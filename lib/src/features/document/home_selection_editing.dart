@@ -81,6 +81,7 @@ extension _FastInkSelectionEditing on _FastInkHomeState {
     if (_doc.readOnly || _doc.inkInputBlocked) return;
     final int token = _doc.pageToken;
     final Set<InkStroke> selection = Set<InkStroke>.of(_ink.selectedStrokes);
+    final Brightness brightness = Theme.of(context).brightness;
     final Color? color = await showDialog<Color>(
       context: context,
       animationStyle: appMotionStyle(context),
@@ -93,10 +94,21 @@ extension _FastInkSelectionEditing on _FastInkHomeState {
             runSpacing: 12,
             children: <Widget>[
               for (final int value in _settings.penColorPresets)
-                IconButton(
-                  tooltip: '#${value.toRadixString(16)}',
-                  onPressed: () => Navigator.pop(context, Color(value)),
-                  icon: Icon(Icons.circle, color: Color(value), size: 32),
+                Builder(
+                  builder: (_) {
+                    final Color display = _isNeutralInkColor(Color(value))
+                        ? (_effectivePaperDark(brightness)
+                              ? Colors.white
+                              : const Color(0xff202124))
+                        : Color(value);
+                    final Color stored = _storageInkColor(display, brightness);
+                    return IconButton(
+                      tooltip:
+                          '#${display.toARGB32().toRadixString(16).substring(2).toUpperCase()}',
+                      onPressed: () => Navigator.pop(context, stored),
+                      icon: Icon(Icons.circle, color: display, size: 32),
+                    );
+                  },
                 ),
             ],
           ),

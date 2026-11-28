@@ -416,6 +416,9 @@ class _FastInkHomeState extends State<FastInkHome>
   /// _sidebarTab：当前侧栏页签编号：页面、目录或书签。
   int _sidebarTab = 0;
 
+  /// _sidebarRenderedWidth：侧栏实际渲染宽度，窄窗口覆盖布局下可能小于设置值。
+  double _sidebarRenderedWidth = 260;
+
   /// _contextMenuRegistered：Windows 文件右键入口是否已注册，用于设置界面展示当前状态。
   bool _contextMenuRegistered = false;
 

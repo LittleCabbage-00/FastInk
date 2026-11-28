@@ -85,6 +85,7 @@ extension _FastInkDocumentView on _FastInkHomeState {
           final double sidebarWidth = compact
               ? math.min(_settings.sidebarWidth, constraints.maxWidth * 0.82)
               : _settings.sidebarWidth;
+          _sidebarRenderedWidth = sidebarWidth;
           // 宽度动画会逐帧改变画布约束，触发整本文稿重新布局和瓦片重建。
           // 一次切换到最终尺寸，保证长 PDF 的侧栏操作及时响应。
           final Widget sidebar = Container(

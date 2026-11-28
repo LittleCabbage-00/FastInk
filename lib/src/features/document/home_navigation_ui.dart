@@ -12,8 +12,14 @@ extension _FastInkNavigationUi on _FastInkHomeState {
             : tr('展开页面导航（页面 / 目录 / 书签）', 'Show pages, outline and bookmarks'),
         child: TextButton.icon(
           key: const ValueKey('page-sidebar-toggle'),
-          onPressed: () =>
-              _updateState(() => _showPageSidebar = !_showPageSidebar),
+          onPressed: () {
+            final bool opening = !_showPageSidebar;
+            _updateState(() => _showPageSidebar = opening);
+            final NoteDocument? document = _doc.document;
+            if (opening && document != null) {
+              _syncSidebarToPage(document, _doc.pageIndex);
+            }
+          },
           style: TextButton.styleFrom(
             minimumSize: const Size(0, 40),
             padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 10),

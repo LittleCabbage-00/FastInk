@@ -63,10 +63,40 @@ extension _FastInkDocumentPage on _FastInkHomeState {
   FileImage _paperFileImage(NotePage page) =>
       _PaperFileImage(File(page.path), _paperImageRevisions[page.path] ?? 0);
 
-  /// 只有模板页调整已有中性墨色，导入底图上的原注释保留配色。
-  bool? _templateInkTone(NotePage page) {
+  /// 当前页是否因深色主题启用了深色阅读滤镜（仅浅色导入页会随主题调暗）。
+  bool _currentPageHasDarkFilter(Brightness brightness) {
+    final NoteDocument? document = _doc.document;
+    if (document == null || document.pages.isEmpty) return false;
+    final int index = _doc.pageIndex.clamp(0, document.pages.length - 1);
+    return _paperDisplayFilter(document.pages[index], brightness) != null;
+  }
+
+  /// 当前页在屏幕上的实际明暗：纸张本身偏暗，或浅色导入页启用了深色阅读滤镜。
+  bool _effectivePaperDark(Brightness brightness) =>
+      _toolState.paperDark || _currentPageHasDarkFilter(brightness);
+
+  /// 将中性墨色映射为工具栏上的可见预览色：浅色导入页启用深色阅读滤镜时显示白色。
+  Color _toolbarDisplayColor(Color color, Brightness brightness) {
+    if (_currentPageHasDarkFilter(brightness) && _isNeutralInkColor(color)) {
+      return Colors.white;
+    }
+    return color;
+  }
+
+  /// 将工具栏选中的中性色还原为适合原始纸面的存储色，保证浅色导入页切回浅色与导出仍清晰可读。
+  Color _storageInkColor(Color color, Brightness brightness) {
+    if (_currentPageHasDarkFilter(brightness) && _isNeutralInkColor(color)) {
+      return const Color(0xff202124);
+    }
+    return color;
+  }
+
+  /// 解析屏幕绘制时的中性墨色策略：模板页按纸色切换；启用深色阅读滤镜的浅色导入页先把白墨规整为深色，
+  /// 避免经反相滤镜后变成与深底融为一体的暗色。
+  bool? _inkDisplayTone(NotePage page, ColorFilter? paperFilter) {
     final appearance = _paperAppearanceCache[page.path];
-    return appearance?.hasTemplate == true ? appearance!.dark : null;
+    if (appearance?.hasTemplate == true) return appearance!.dark;
+    return paperFilter != null ? false : null;
   }
 
   /// 组装单页底图、嵌入图、笔迹与浮层；高清与可编辑内容只属于当前已装载页，邻页保留低分辨率预览。
@@ -179,7 +209,7 @@ extension _FastInkDocumentPage on _FastInkHomeState {
                 InkLayer(
                   controller: _ink,
                   displayFilter: paperFilter,
-                  paperDark: _templateInkTone(page),
+                  paperDark: _inkDisplayTone(page, paperFilter),
                   claimImageTouch: _claimImageTouch,
                   tool: _toolState.tool,
                   lassoShape: LassoShape.values.firstWhere(

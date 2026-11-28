@@ -78,9 +78,15 @@ extension _FastInkPageSidebar on _FastInkHomeState {
               ButtonSegment<int>(value: 2, label: Text(tr('书签'))),
             ],
             selected: <int>{_sidebarTab},
-            onSelectionChanged: (Set<int> values) => _updateState(() {
-              _sidebarTab = values.first;
-            }),
+            onSelectionChanged: (Set<int> values) {
+              final int nextTab = values.first;
+              _updateState(() {
+                _sidebarTab = nextTab;
+              });
+              if (nextTab != 1) {
+                _syncSidebarToPage(document, _doc.pageIndex);
+              }
+            },
           ),
         ),
         if (_sidebarTab == 0)
@@ -170,6 +176,17 @@ extension _FastInkPageSidebar on _FastInkHomeState {
                       scrollController: _thumbnailScroll,
                       padding: const EdgeInsets.fromLTRB(12, 0, 14, 20),
                       itemCount: visiblePageCount,
+                      itemExtentBuilder: (int itemIndex, _) {
+                        if (itemIndex < 0 || itemIndex >= visiblePageCount) {
+                          return null;
+                        }
+                        return _thumbExtent(
+                          document,
+                          bookmarkedIndexes?[itemIndex] ?? itemIndex,
+                          sidebarWidth,
+                          _pageAspectRatioCache,
+                        );
+                      },
                       buildDefaultDragHandles: _sidebarTab == 0,
                       onReorderItem: (int oldIndex, int newIndex) {
                         if (_sidebarTab == 0) {
@@ -244,7 +261,10 @@ extension _FastInkPageSidebar on _FastInkHomeState {
                                       ),
                                       child: InkPreview(
                                         displayFilter: paperFilter,
-                                        paperDark: _templateInkTone(page),
+                                        paperDark: _inkDisplayTone(
+                                          page,
+                                          paperFilter,
+                                        ),
                                         sourceSize: previewSize,
                                         strokes:
                                             previewStrokes ??
@@ -684,29 +704,86 @@ extension _FastInkPageSidebar on _FastInkHomeState {
         .whenComplete(() => _sidebarImagesQueued.remove(generation));
   }
 
-  /// 按逐页实际槽位高度累计偏移，使侧栏当前页进入可见范围，不按固定页高猜测滚动位置。
+  /// 让侧栏缩略图跟随当前页或滑动中的居中页；列表尚未挂载时可延后到首帧后定位。
+  void _syncSidebarToPage(
+    NoteDocument document,
+    int index, {
+    bool deferIfDetached = true,
+  }) {
+    if (!mounted ||
+        !_showPageSidebar ||
+        _sidebarTab == 1 ||
+        !identical(_doc.document, document)) {
+      return;
+    }
+    if (_thumbnailScroll.hasClients) {
+      _animateSidebarToPage(document, index, _sidebarRenderedWidth);
+      return;
+    }
+    if (!deferIfDetached) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !_showPageSidebar ||
+          _sidebarTab == 1 ||
+          !identical(_doc.document, document)) {
+        return;
+      }
+      final int currentTarget = _viewport.pendingVisiblePage ?? _doc.pageIndex;
+      if (currentTarget != index) return;
+      _animateSidebarToPage(document, index, _sidebarRenderedWidth);
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  /// 按逐页实际槽位高度累计偏移，使侧栏当前页进入可见范围；减少动画或电池模式下直接跳转，避免传给 animateTo 零时长。
   void _animateSidebarToPage(
     NoteDocument document,
     int index,
     double sidebarWidth,
   ) {
-    if (!_thumbnailScroll.hasClients) return;
+    if (!_showPageSidebar || _sidebarTab == 1 || !_thumbnailScroll.hasClients) {
+      return;
+    }
+    final List<int>? bookmarkedIndexes = _sidebarTab == 2
+        ? (_currentLibraryDocument?.bookmarkedPages ?? const <int>[])
+              .where((int page) => page >= 0 && page < document.pages.length)
+              .toList()
+        : null;
+    final int slot = bookmarkedIndexes == null
+        ? index
+        : bookmarkedIndexes.indexOf(index);
+    if (slot < 0) return;
+    final double width = sidebarWidth > 0
+        ? sidebarWidth
+        : _settings.sidebarWidth;
     double offset = 0;
-    for (int i = 0; i < index; i++) {
-      offset += _thumbExtent(document, i, sidebarWidth, _pageAspectRatioCache);
+    for (int i = 0; i < slot; i++) {
+      final int pageIndex = bookmarkedIndexes?[i] ?? i;
+      offset += _thumbExtent(document, pageIndex, width, _pageAspectRatioCache);
     }
     final double itemH = _thumbExtent(
       document,
       index,
-      sidebarWidth,
+      width,
       _pageAspectRatioCache,
     );
     final double viewport = _thumbnailScroll.position.viewportDimension;
-    final double target = offset + itemH / 2 - viewport / 2;
-    _thumbnailScroll.animateTo(
-      target.clamp(0.0, _thumbnailScroll.position.maxScrollExtent),
-      duration: appMotionDuration(context, 160),
-      curve: Curves.easeOutCubic,
+    final double target = (offset + itemH / 2 - viewport / 2).clamp(
+      0.0,
+      _thumbnailScroll.position.maxScrollExtent,
+    );
+    if ((target - _thumbnailScroll.offset).abs() < 0.5) return;
+    final Duration duration = appMotionDuration(context, 160);
+    if (duration <= Duration.zero) {
+      _thumbnailScroll.jumpTo(target);
+      return;
+    }
+    unawaited(
+      _thumbnailScroll.animateTo(
+        target,
+        duration: duration,
+        curve: Curves.easeOutCubic,
+      ),
     );
   }
 }

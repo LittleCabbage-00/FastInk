@@ -295,7 +295,8 @@ extension _FastInkToolbar on _FastInkHomeState {
     return KeyedSubtree(
       key: ValueKey<String>('ink-options-${_toolState.tool.name}'),
       child: _toolbarGroup(<Widget>[
-        for (final Color color in colors) _colorButton(color),
+        for (int index = 0; index < colors.length; index++)
+          _colorButton(colors[index], presetIndex: index),
         Builder(
           builder: (BuildContext anchorContext) => IconButton(
             tooltip: tr('更多颜色'),

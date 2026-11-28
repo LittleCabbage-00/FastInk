@@ -200,18 +200,27 @@ extension _FastInkTextControls on _FastInkHomeState {
           ],
         ),
         Builder(
-          builder: (BuildContext anchorContext) => IconButton(
-            tooltip: tr('文字颜色'),
-            onPressed: () => unawaited(_showToolbarColorPalette(anchorContext)),
-            icon: DecoratedBox(
-              decoration: BoxDecoration(
-                color: _toolState.textColor,
-                shape: BoxShape.circle,
-                border: Border.all(color: Colors.white70, width: 1.5),
+          builder: (BuildContext anchorContext) {
+            final ColorScheme colors = Theme.of(context).colorScheme;
+            final Color previewColor = _toolbarDisplayColor(
+              _toolState.textColor,
+              colors.brightness,
+            );
+            return IconButton(
+              tooltip: tr('文字颜色'),
+              onPressed: () =>
+                  unawaited(_showToolbarColorPalette(anchorContext)),
+              icon: DecoratedBox(
+                key: const ValueKey<String>('text-color-preview'),
+                decoration: BoxDecoration(
+                  color: previewColor,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: colors.outlineVariant, width: 1.5),
+                ),
+                child: const SizedBox(width: 19, height: 19),
               ),
-              child: const SizedBox(width: 19, height: 19),
-            ),
-          ),
+            );
+          },
         ),
         IconButton(
           tooltip: tr(_toolState.textToolPinned ? '取消连续插入文本框' : '固定文本工具，连续插入'),

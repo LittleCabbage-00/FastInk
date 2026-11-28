@@ -105,12 +105,20 @@ extension _FastInkDocumentViewport on _FastInkHomeState {
       // 取消中间回调，避免错误地跳回第一页。
       _viewport.visiblePageTimer?.cancel();
       _viewport.pendingVisiblePage = null;
+      final NoteDocument? document = _doc.document;
+      if (document != null) {
+        _syncSidebarToPage(document, index, deferIfDetached: false);
+      }
       return;
     }
     if (index == _viewport.pendingVisiblePage) {
       return;
     }
     _viewport.pendingVisiblePage = index;
+    final NoteDocument? document = _doc.document;
+    if (document != null) {
+      _syncSidebarToPage(document, index, deferIfDetached: false);
+    }
     _viewport.visiblePageTimer?.cancel();
     // 连续滚动中只加载用户真正停留的页面，避免快速扫过数十页时
     // 反复解码高清图和读写笔迹。

@@ -179,6 +179,7 @@ extension _FastInkDocumentLoad on _FastInkHomeState {
         'Loading page ${index + 1} only…',
       );
     });
+    _syncSidebarToPage(document, index);
     // 离开页（inkPage 指向的那页）刷盘。上面已经掐了输入，这就是最终内容。
     final saved = await _saveNow();
     if (!mounted ||
@@ -215,13 +216,6 @@ extension _FastInkDocumentLoad on _FastInkHomeState {
       _pageInkCache.put(leaving.path, PageInk(strokes: _ink.snapshot()));
     }
 
-    if (_showPageSidebar && _sidebarTab == 0) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          _animateSidebarToPage(document, index, _settings.sidebarWidth);
-        }
-      });
-    }
     try {
       _repository.prioritizePdfPage(document, page);
       // 预取页数按翻页间隔的指数移动平均调整。

@@ -25,7 +25,7 @@ extension _FastInkToolbarPreferences on _FastInkHomeState {
           ]
         : _settings.penColorPresets.map(Color.new).toList();
     if (_toolState.tool == InkTool.highlighter) return result;
-    final Color contrast = _toolState.paperDark
+    final Color contrast = _effectivePaperDark(Theme.of(context).brightness)
         ? Colors.white
         : const Color(0xff202124);
     final int neutralSlot = result.indexWhere(_isNeutralInkColor);
@@ -42,7 +42,7 @@ extension _FastInkToolbarPreferences on _FastInkHomeState {
         .map(Color.new)
         .toList()
         .indexWhere(_isNeutralInkColor);
-    final Color contrast = _toolState.paperDark
+    final Color contrast = _effectivePaperDark(Theme.of(context).brightness)
         ? Colors.white
         : const Color(0xff202124);
     if (neutralSlot >= 0 && color.toARGB32() == contrast.toARGB32()) {
@@ -67,6 +67,7 @@ extension _FastInkToolbarPreferences on _FastInkHomeState {
     final RenderObject? overlayObject = overlayState?.context
         .findRenderObject();
     if (anchorObject is! RenderBox || overlayObject is! RenderBox) return;
+    final Brightness brightness = Theme.of(context).brightness;
     final Offset anchorOffset = anchorObject.localToGlobal(
       Offset.zero,
       ancestor: overlayObject,
@@ -80,28 +81,36 @@ extension _FastInkToolbarPreferences on _FastInkHomeState {
       ),
       constraints: const BoxConstraints.tightFor(width: 272),
       items: <PopupMenuEntry<Color>>[
-        _ColorPalettePopup(colors: _palette, selected: _toolState.color),
+        _ColorPalettePopup(
+          colors: _palette,
+          selected: _toolState.tool == InkTool.highlighter
+              ? _toolState.color
+              : _toolbarDisplayColor(_toolState.color, brightness),
+        ),
       ],
     );
     if (!mounted || chosen == null) return;
+    final Color stored = _toolState.tool == InkTool.highlighter
+        ? chosen
+        : _storageInkColor(chosen, Theme.of(context).brightness);
     final bool saveAsPenDefault = _toolState.tool == InkTool.pen;
     _updateState(() {
-      _toolState.color = chosen;
+      _toolState.color = stored;
       if (_toolState.tool == InkTool.pen) {
-        _settings.penColor = chosen.toARGB32();
+        _settings.penColor = stored.toARGB32();
       }
       if (_toolState.tool == InkTool.highlighter) {
-        _toolState.highlighterColor = chosen;
+        _toolState.highlighterColor = stored;
       }
-      if (_toolState.tool == InkTool.text) _toolState.textColor = chosen;
+      if (_toolState.tool == InkTool.text) _toolState.textColor = stored;
       if (slotIndex != null &&
           slotIndex >= 0 &&
           slotIndex < _settings.penColorPresets.length) {
-        _settings.penColorPresets[slotIndex] = chosen.toARGB32();
+        _settings.penColorPresets[slotIndex] = stored.toARGB32();
       }
     });
     if (slotIndex != null) await _persistPenColorPresets();
-    if (saveAsPenDefault) await _setDefaultPenColor(chosen);
+    if (saveAsPenDefault) await _setDefaultPenColor(stored);
   }
 
   /// 返回当前笔类对应的快速宽度列表，普通笔与荧光笔分开读取。

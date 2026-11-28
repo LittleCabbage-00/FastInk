@@ -2,8 +2,13 @@ part of '../../app/fastink_app.dart';
 
 extension _FastInkPenPresets on _FastInkHomeState {
   /// 创建快速颜色按钮，选中状态来自当前工具颜色；点击可选择或编辑对应颜色槽。
-  Widget _colorButton(Color color) {
-    final bool selected = _toolState.color.toARGB32() == color.toARGB32();
+  Widget _colorButton(Color color, {int? presetIndex}) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final Brightness brightness = scheme.brightness;
+    final Color activeDisplay = _toolState.tool == InkTool.highlighter
+        ? _toolState.color
+        : _toolbarDisplayColor(_toolState.color, brightness);
+    final bool selected = activeDisplay.toARGB32() == color.toARGB32();
     return Builder(
       builder: (BuildContext anchorContext) => Tooltip(
         message:
@@ -12,30 +17,37 @@ extension _FastInkPenPresets on _FastInkHomeState {
           borderRadius: BorderRadius.circular(20),
           onTap: () {
             if (selected) {
-              final int? slotIndex = _compactColorSlotIndex(color);
+              final int? slotIndex =
+                  presetIndex ?? _compactColorSlotIndex(color);
               unawaited(
                 _showToolbarColorPalette(anchorContext, slotIndex: slotIndex),
               );
               return;
             }
+            final Color stored = _toolState.tool == InkTool.highlighter
+                ? color
+                : _storageInkColor(color, brightness);
             _updateState(() {
-              _toolState.color = color;
+              _toolState.color = stored;
               if (_toolState.tool == InkTool.eraser) {
                 _toolState.tool = _toolState.lastInkTool;
               }
               if (_toolState.tool == InkTool.pen) {
-                _settings.penColor = color.toARGB32();
+                _settings.penColor = stored.toARGB32();
               } else if (_toolState.tool == InkTool.highlighter) {
-                _toolState.highlighterColor = color;
+                _toolState.highlighterColor = stored;
               } else if (_toolState.tool == InkTool.text) {
-                _toolState.textColor = color;
+                _toolState.textColor = stored;
               }
             });
             if (_toolState.tool == InkTool.pen) {
-              unawaited(_setDefaultPenColor(color));
+              unawaited(_setDefaultPenColor(stored));
             }
           },
           child: Container(
+            key: presetIndex == null
+                ? null
+                : ValueKey<String>('toolbar-color-$presetIndex'),
             width: 32,
             height: 32,
             margin: const EdgeInsets.symmetric(horizontal: 2, vertical: 8),
@@ -43,7 +55,9 @@ extension _FastInkPenPresets on _FastInkHomeState {
               color: color,
               shape: BoxShape.circle,
               border: Border.all(
-                color: selected ? const Color(0xff9da7ff) : Colors.white38,
+                color: selected
+                    ? const Color(0xff9da7ff)
+                    : scheme.outlineVariant,
                 width: selected ? 3 : 1,
               ),
             ),
