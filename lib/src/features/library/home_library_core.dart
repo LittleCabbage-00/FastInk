@@ -176,7 +176,7 @@ extension _FastInkLibraryCore on _FastInkHomeState {
     return 'md-$hash';
   }
 
-  /// 标记实际装载页为脏，按配置重置自动保存定时任务，并更新保存状态提示。
+  /// 标记实际装载页为脏，按配置重置自动保存定时任务，并仅在状态文本真正变化时刷新界面。
   void _inkCommitted() {
     _doc.dirty = true;
     _doc.saveTimer?.cancel();
@@ -186,20 +186,29 @@ extension _FastInkLibraryCore on _FastInkHomeState {
         _saveWhenIdle,
       );
     }
-    if (mounted) {
-      _updateState(
-        () => _doc.status = _settings.autoSaveEnabled
-            ? tr('正在后台保存当前页…', 'Saving current page in the background…')
-            : tr(
-                '已修改 · 自动保存已关闭（切页或退出时仍会补存）',
-                'Modified · auto save is off (changes are still saved on page switch or exit)',
-              ),
-      );
+    final String nextStatus = _settings.autoSaveEnabled
+        ? tr('正在后台保存当前页…', 'Saving current page in the background…')
+        : tr(
+            '已修改 · 自动保存已关闭（切页或退出时仍会补存）',
+            'Modified · auto save is off (changes are still saved on page switch or exit)',
+          );
+    if (mounted && _doc.status != nextStatus) {
+      _updateState(() => _doc.status = nextStatus);
     }
   }
 
-  /// 接收内容/选择层需要工具栏同步的低频通知，刷新首页依赖状态；活动采样另用局部重绘信号。
+  /// 接收内容/选择层需要工具栏同步的低频通知；连续落笔且撤销/重做/选区状态未变化时跳过整页 setState。
   void _inkChanged() {
+    final Object signature = (
+      _ink.canUndo,
+      _ink.canRedo,
+      _ink.hasSelection,
+      _ink.isTextRelocating,
+      _ink.selectedTextStroke,
+      _ink.hasSelection ? _ink.selectionBounds : null,
+    );
+    if (_lastInkUiSignature == signature) return;
+    _lastInkUiSignature = signature;
     if (mounted) _updateState(() {});
   }
 
@@ -232,33 +241,32 @@ extension _FastInkLibraryCore on _FastInkHomeState {
     }
     _doc.saveTimer?.cancel();
     _doc.dirty = false;
-    // 入队前截取笔迹快照，后续修改不会写入这次保存。
-    final PageInk snapshot = PageInk(strokes: _ink.snapshot());
+    // 入队前截取增量保存负载：已编码历史笔画直接复用字符串，避免每次自动保存深拷贝十万点。
+    final (PageInkSavePayload payload, void Function(Map<int, String>) adopt) =
+        _ink.buildSavePayload();
 
     // 保存失败后清理队列状态，下一次保存仍可入队。
     final write = _doc.saveChain
         .catchError((Object _) {})
         .then(
-          (_) => _repository.savePageInk(
-            document,
-            page,
-            snapshot,
-            takeSnapshotOwnership: true,
-          ),
+          (_) => _repository
+              .savePageInkPayload(document, page, payload)
+              .then(adopt),
         );
     _doc.saveChain = write;
     try {
       await write;
       // 状态只在仍是这一页的笔迹时更新，否则用户已经翻走，"当前页"会误导。
       if (mounted && identical(page, _doc.inkPage)) {
-        _updateState(() {
-          _doc.status = _doc.dirty
-              ? tr('有新的修改等待保存…', 'New changes are waiting to be saved…')
-              : tr(
-                  '已保存 · 仅写入当前页笔迹',
-                  'Saved · only current-page ink was written',
-                );
-        });
+        final String nextStatus = _doc.dirty
+            ? tr('有新的修改等待保存…', 'New changes are waiting to be saved…')
+            : tr(
+                '已保存 · 仅写入当前页笔迹',
+                'Saved · only current-page ink was written',
+              );
+        if (_doc.status != nextStatus) {
+          _updateState(() => _doc.status = nextStatus);
+        }
       }
       return identical(write, _doc.saveChain) ? !_doc.dirty : _saveNow();
     } catch (error) {

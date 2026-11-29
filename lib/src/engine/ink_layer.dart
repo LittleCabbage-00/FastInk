@@ -78,27 +78,21 @@ class InkPreview extends StatelessWidget {
         if (images != null)
           Positioned.fill(child: IgnorePointer(child: _images(source, images))),
         // 覆盖层只负责显示，不参与命中测试，避免挡住缩略图的点击翻页。
+        // 当前页缩略图改用单张受限位图 + 增量追加缓存（_LiveInkThumbnail），
+        // 不再在侧栏挂载几十块主画布瓦片 RepaintBoundary 并争抢主瓦片缓存队列。
         if (liveController != null)
           Positioned.fill(
             child: IgnorePointer(
-              child: _displayInk(
-                _images(
-                  source,
-                  (rect) => FittedBox(
-                    fit: BoxFit.fill,
-                    child: SizedBox(
-                      width: source.width,
-                      height: source.height,
-                      child: _CommittedInkLayers(
-                        controller: liveController,
-                        strokes: strokes,
-                        previewScale: rect.width / source.width,
-                        paperDark: paperDark,
-                      ),
-                    ),
-                  ),
+              child: _images(
+                source,
+                (rect) => _LiveInkThumbnail(
+                  controller: liveController,
+                  strokes: strokes,
+                  sourceSize: source,
+                  previewSize: rect.size,
+                  paperDark: paperDark,
+                  displayFilter: displayFilter,
                 ),
-                displayFilter,
               ),
             ),
           )
@@ -161,6 +155,395 @@ class InkPreview extends StatelessWidget {
       );
     },
   );
+}
+
+/// 当前页在侧栏中的轻量实时缩略层。
+/// 原先侧栏复用主画布 _CommittedInkLayers，为一张 200px 缩略图挂载 35–63 块 RepaintBoundary 瓦片
+/// 并共用主瓦片队列；改为单张受限位图 + 增量追加缓存后，主画布拖动/缩放零重建，连续书写仅 O(1) 补绘尾部新笔。
+class _LiveInkThumbnail extends StatefulWidget {
+  const _LiveInkThumbnail({
+    required this.controller,
+    required this.strokes,
+    required this.sourceSize,
+    required this.previewSize,
+    required this.paperDark,
+    required this.displayFilter,
+  });
+
+  /// controller：当前页笔迹控制器，订阅 committedRepaint 并复用其单笔 Picture 缓存。
+  final InkController controller;
+
+  /// strokes：当前页已提交笔画列表。
+  final List<InkStroke> strokes;
+
+  /// sourceSize：原页面逻辑尺寸，笔画归一化坐标按此尺寸解释。
+  final Size sourceSize;
+
+  /// previewSize：缩略图在侧栏里的实际逻辑尺寸。
+  final Size previewSize;
+
+  /// paperDark：模板纸色明暗策略。
+  final bool? paperDark;
+
+  /// displayFilter：深色阅读滤镜，直接附着在缩略图位图绘制 Paint 上。
+  final ColorFilter? displayFilter;
+
+  @override
+  State<_LiveInkThumbnail> createState() => _LiveInkThumbnailState();
+}
+
+class _LiveInkThumbnailState extends State<_LiveInkThumbnail> {
+  /// _image：单张缩略图 GPU 位图，由本 State 拥有并在替换或 dispose 时释放。
+  ui.Image? _image;
+
+  /// _timer：延迟烘培缩略图位图的防抖定时器，避免连笔期间频繁离屏光栅化。
+  Timer? _timer;
+
+  /// _generation：烘培任务代次，异步结果必须与当前代次一致才能提交。
+  int _generation = 0;
+
+  /// _baked*：记录 _image 对应的内容与尺寸身份，用于精确命中和增量追加校验。
+  int _bakedRevision = -1;
+  int _bakedStructureEpoch = -1;
+  int _bakedCacheEpoch = -1;
+  int _bakedStrokeCount = 0;
+  InkStroke? _bakedLastStroke;
+  (int, int) _bakedPixels = (0, 0);
+  Size _bakedSourceSize = Size.zero;
+  bool? _bakedPaperDark;
+
+  /// _hl*：按修订号与结构代次增量缓存“是否含荧光笔”，避免每次 build 扫描数千条笔画。
+  int _hlCheckedRevision = -1;
+  int _hlCheckedStructureEpoch = -1;
+  int _hlCheckedCount = 0;
+  bool _hlCachedResult = false;
+
+  bool _hasHighlighter(List<InkStroke> strokes) {
+    final rev = widget.controller._committedRevision.value;
+    final epoch = widget.controller._committedStructureEpoch;
+    if (_hlCheckedRevision == rev && _hlCheckedStructureEpoch == epoch) {
+      return _hlCachedResult;
+    }
+    if (_hlCheckedStructureEpoch == epoch && _hlCheckedCount <= strokes.length) {
+      if (!_hlCachedResult) {
+        for (var i = _hlCheckedCount; i < strokes.length; i++) {
+          if (strokes[i].kind == StrokeKind.highlighter) {
+            _hlCachedResult = true;
+            break;
+          }
+        }
+      }
+    } else {
+      _hlCachedResult = strokes.any((s) => s.kind == StrokeKind.highlighter);
+    }
+    _hlCheckedRevision = rev;
+    _hlCheckedStructureEpoch = epoch;
+    _hlCheckedCount = strokes.length;
+    return _hlCachedResult;
+  }
+
+  List<InkStroke> get _displayStrokes =>
+      identical(widget.strokes, widget.controller.strokes)
+      ? widget.controller._displayStrokes
+      : widget.strokes;
+
+  (int, int) _targetPixels(double dpr) => (
+    (widget.previewSize.width * dpr).ceil().clamp(1, 720),
+    (widget.previewSize.height * dpr).ceil().clamp(1, 1024),
+  );
+
+  bool _canUseIncremental(
+    List<InkStroke> strokes,
+    (int, int) pixels,
+    bool hasHighlighter,
+  ) =>
+      !hasHighlighter &&
+      _image != null &&
+      _bakedPixels == pixels &&
+      _bakedSourceSize == widget.sourceSize &&
+      _bakedPaperDark == widget.paperDark &&
+      _bakedStructureEpoch == widget.controller._committedStructureEpoch &&
+      _bakedCacheEpoch == widget.controller._committedRenderCache.epoch &&
+      _bakedStrokeCount > 0 &&
+      _bakedStrokeCount < strokes.length &&
+      identical(strokes[_bakedStrokeCount - 1], _bakedLastStroke);
+
+  bool _isExactMatch((int, int) pixels) =>
+      _image != null &&
+      _bakedPixels == pixels &&
+      _bakedSourceSize == widget.sourceSize &&
+      _bakedPaperDark == widget.paperDark &&
+      _bakedRevision == widget.controller._committedRevision.value &&
+      _bakedStructureEpoch == widget.controller._committedStructureEpoch &&
+      _bakedCacheEpoch == widget.controller._committedRenderCache.epoch;
+
+  void _disposeImage() {
+    _image?.dispose();
+    _image = null;
+    _bakedRevision = -1;
+    _bakedStrokeCount = 0;
+    _bakedLastStroke = null;
+  }
+
+  /// 密集页（> 60 笔）在擦除、选区拖动或结构变更后的后台重烘培期间保留已有单张缩略位图，
+  /// 避免侧栏每帧退回全页数千笔矢量重绘拖垮主画布交互。
+  static const int _denseDeferThreshold = 60;
+
+  void _onCommittedChanged() {
+    if (!mounted) return;
+    _scheduleBake();
+    final strokes = _displayStrokes;
+    final bool deferDenseDuringInteraction =
+        _image != null &&
+        strokes.length > _denseDeferThreshold &&
+        widget.controller.isInteracting;
+    if (deferDenseDuringInteraction) return;
+    setState(() {});
+  }
+
+  void _onControllerChanged() {
+    if (!mounted) return;
+    // 手势结束（如抬起橡皮或结束选区变换）且当前缩略图仍停留在旧修订时，补发一次后台重烘培。
+    if (!widget.controller.isInteracting &&
+        _bakedRevision != widget.controller._committedRevision.value) {
+      _scheduleBake();
+    }
+  }
+
+  void _scheduleBake() {
+    _timer?.cancel();
+    final generation = ++_generation;
+    final strokes = _displayStrokes;
+    if (strokes.isEmpty) {
+      _disposeImage();
+      return;
+    }
+    if (_hasHighlighter(strokes)) {
+      _disposeImage();
+      return;
+    }
+    // 侧栏缩略图属于次要预览，放宽 220ms 防抖并避让主画布书写和拖动。
+    _timer = Timer(const Duration(milliseconds: 220), () async {
+      if (!mounted || generation != _generation) return;
+      final dpr = MediaQuery.devicePixelRatioOf(context);
+      final pixels = _targetPixels(dpr);
+      if (_isExactMatch(pixels)) return;
+      final allowed = await widget.controller._waitForRasterTurn(
+        () => mounted && generation == _generation,
+      );
+      if (!allowed || !mounted || generation != _generation) return;
+      final currentStrokes = _displayStrokes;
+      if (currentStrokes.isEmpty || _hasHighlighter(currentStrokes)) {
+        return;
+      }
+      final source = widget.sourceSize;
+      if (source.isEmpty) return;
+      final bool incremental = _canUseIncremental(
+        currentStrokes,
+        pixels,
+        false,
+      );
+      final int start = incremental ? _bakedStrokeCount : 0;
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      if (incremental && _image != null) {
+        canvas.drawImage(
+          _image!,
+          Offset.zero,
+          Paint()..filterQuality = FilterQuality.none,
+        );
+      }
+      canvas.scale(pixels.$1 / source.width, pixels.$2 / source.height);
+      for (var i = start; i < currentStrokes.length; i++) {
+        widget.controller._committedRenderCache.paint(
+          canvas,
+          source,
+          currentStrokes[i],
+          paperDark: widget.paperDark,
+        );
+      }
+      final picture = recorder.endRecording();
+      ui.Image nextImage;
+      try {
+        nextImage = await picture.toImage(pixels.$1, pixels.$2);
+      } catch (_) {
+        return;
+      } finally {
+        picture.dispose();
+      }
+      if (!mounted || generation != _generation) {
+        nextImage.dispose();
+        return;
+      }
+      final previous = _image;
+      _image = nextImage;
+      _bakedRevision = widget.controller._committedRevision.value;
+      _bakedStructureEpoch = widget.controller._committedStructureEpoch;
+      _bakedCacheEpoch = widget.controller._committedRenderCache.epoch;
+      _bakedStrokeCount = currentStrokes.length;
+      _bakedLastStroke = currentStrokes.last;
+      _bakedPixels = pixels;
+      _bakedSourceSize = source;
+      _bakedPaperDark = widget.paperDark;
+      previous?.dispose();
+      setState(() {});
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.committedRepaint.addListener(_onCommittedChanged);
+    widget.controller.addListener(_onControllerChanged);
+    _scheduleBake();
+  }
+
+  @override
+  void didUpdateWidget(covariant _LiveInkThumbnail old) {
+    super.didUpdateWidget(old);
+    if (!identical(old.controller, widget.controller)) {
+      old.controller.committedRepaint.removeListener(_onCommittedChanged);
+      old.controller.removeListener(_onControllerChanged);
+      widget.controller.committedRepaint.addListener(_onCommittedChanged);
+      widget.controller.addListener(_onControllerChanged);
+      _disposeImage();
+      _scheduleBake();
+      return;
+    }
+    if (old.sourceSize != widget.sourceSize ||
+        old.previewSize != widget.previewSize ||
+        old.paperDark != widget.paperDark) {
+      _scheduleBake();
+    }
+  }
+
+  @override
+  void dispose() {
+    _generation++;
+    _timer?.cancel();
+    widget.controller.committedRepaint.removeListener(_onCommittedChanged);
+    widget.controller.removeListener(_onControllerChanged);
+    _disposeImage();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final pixels = _targetPixels(dpr);
+    final strokes = _displayStrokes;
+    final hasHighlighter = _hasHighlighter(strokes);
+    final exact = !hasHighlighter && _isExactMatch(pixels);
+    final incremental =
+        !exact && _canUseIncremental(strokes, pixels, hasHighlighter);
+    // 密集页发生非追加结构改动（如橡皮擦除、撤销、选区拖动）时，后台重烘培完成前先沿用已有缩略位图，
+    // 避免 200px 侧栏在主画布 60Hz 擦除期间逐帧重画数千条矢量笔画。
+    final keepStaleDenseImage =
+        !exact &&
+        !incremental &&
+        !hasHighlighter &&
+        _image != null &&
+        strokes.length > _denseDeferThreshold &&
+        _bakedSourceSize == widget.sourceSize &&
+        _bakedPaperDark == widget.paperDark;
+    return RepaintBoundary(
+      child: CustomPaint(
+        isComplex: true,
+        painter: _LiveInkThumbnailPainter(
+          controller: widget.controller,
+          strokes: strokes,
+          sourceSize: widget.sourceSize,
+          paperDark: widget.paperDark,
+          displayFilter: widget.displayFilter,
+          cachedImage: (exact || incremental || keepStaleDenseImage)
+              ? _image
+              : null,
+          cachedStrokeCount: (exact || keepStaleDenseImage)
+              ? strokes.length
+              : incremental
+              ? _bakedStrokeCount
+              : 0,
+          revision: keepStaleDenseImage
+              ? _bakedRevision
+              : widget.controller._committedRevision.value,
+          bakedRevision: _bakedRevision,
+        ),
+      ),
+    );
+  }
+}
+
+class _LiveInkThumbnailPainter extends CustomPainter {
+  _LiveInkThumbnailPainter({
+    required this.controller,
+    required this.strokes,
+    required this.sourceSize,
+    required this.paperDark,
+    required this.displayFilter,
+    required this.cachedImage,
+    required this.cachedStrokeCount,
+    required this.revision,
+    required this.bakedRevision,
+  });
+
+  final InkController controller;
+  final List<InkStroke> strokes;
+  final Size sourceSize;
+  final bool? paperDark;
+  final ColorFilter? displayFilter;
+  final ui.Image? cachedImage;
+  final int cachedStrokeCount;
+  final int revision;
+  final int bakedRevision;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty || sourceSize.isEmpty) return;
+    final image = cachedImage;
+    if (image != null) {
+      final paint = Paint()..filterQuality = FilterQuality.low;
+      if (displayFilter != null) paint.colorFilter = displayFilter;
+      canvas.drawImageRect(
+        image,
+        Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
+        Offset.zero & size,
+        paint,
+      );
+      if (cachedStrokeCount >= strokes.length) return;
+    }
+    if (strokes.isEmpty) return;
+    if (displayFilter != null) {
+      canvas.saveLayer(
+        Offset.zero & size,
+        Paint()..colorFilter = displayFilter,
+      );
+    }
+    canvas
+      ..save()
+      ..scale(size.width / sourceSize.width, size.height / sourceSize.height);
+    final start = image != null ? cachedStrokeCount : 0;
+    for (var i = start; i < strokes.length; i++) {
+      controller._committedRenderCache.paint(
+        canvas,
+        sourceSize,
+        strokes[i],
+        paperDark: paperDark,
+      );
+    }
+    canvas.restore();
+    if (displayFilter != null) canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _LiveInkThumbnailPainter old) =>
+      old.controller != controller ||
+      old.revision != revision ||
+      old.bakedRevision != bakedRevision ||
+      !identical(old.cachedImage, cachedImage) ||
+      old.cachedStrokeCount != cachedStrokeCount ||
+      old.sourceSize != sourceSize ||
+      old.paperDark != paperDark ||
+      old.displayFilter != displayFilter;
 }
 
 /// 页面在预览框里的实际摆放矩形，与 [BoxFit.contain] 一致。

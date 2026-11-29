@@ -24,7 +24,7 @@ PowerShell 脚本使用 UTF-8 BOM 编码，以兼容 Windows PowerShell 5.1；�
 
 诊断截图写入 `build/diagnostics/`，构建、测试与校验报告写入 `build/reports/`。测试可通过 `-DenseInkPath` 和 `-PdfSamplePath` 指定本机样本，样本不放入代码或发行包。
 
-`windows/tools/` 存放运行时组件。GitHub Actions 在构建前下载组件，x64 和 ARM64 各自输出 EXE 安装程序、便携 ZIP 和 SHA-256 清单。校验会核对便携包的程序架构和启动结果，再试装 EXE，逐项比对安装的文件并卸载测试副本。
+`windows/tools/` 存放运行时组件。GitHub Actions 在构建前下载组件，x64 和 ARM64 各自输出 EXE 安装程序、便携 ZIP 和 SHA-256 清单。校验会核对便携包的程序架构和启动结果，再试装 EXE，逐项比对安装的文件并卸载测试副本；通过 `v*` 标签触发且双架构校验全部通过后，工作流会自动汇总已校验产物创建或更新对应的 GitHub Release。
 
 Windows 原生探针、打包与资源保护回归在 `test/windows/`。图标由 `generate_icon.py` 生成，普通构建直接读取项目内的 PNG 和 ICO。
 

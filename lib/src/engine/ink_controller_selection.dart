@@ -66,101 +66,181 @@ extension InkControllerSelection on InkController {
   }
 
   /// 按页面逻辑尺寸、半径和橡皮模式命中并擦除；返回是否真正改变内容，连续事件由外层事务合并。
-  bool eraseAt(InkPoint point, Size size, double radius, EraserMode mode) {
-    // 一次擦除手势共享边界缓存和历史事务；松笔后统一提交撤销记录。
+  bool eraseAt(InkPoint point, Size size, double radius, EraserMode mode) =>
+      eraseBatch(<(InkPoint, Size, double, EraserMode)>[
+        (point, size, radius, mode),
+      ]);
+
+  /// 批量处理同一显示帧内合并的多个橡皮采样点，只执行一次笔画列表更新、一次瓦片增量差分
+  /// 与一次重绘通知，避免 120–240Hz 触笔事件在单帧内反复扫描整页与多次触发重绘。
+  bool eraseBatch(List<(InkPoint, Size, double, EraserMode)> samples) {
+    if (samples.isEmpty || strokes.isEmpty) return false;
+    _eraserBounds.ensureIndexed(strokes);
+
     _InkHistorySnapshot? before;
-    final double radiusSquared = radius * radius;
-    bool changed = false;
+    bool anyChanged = false;
+    bool imagesChanged = false;
+    // 记录本次批处理里原笔画到切分结果的映射（原始对象 -> 最终保留子段列表），
+    // 供瓦片缓存原地增量更新，避免整页 3,000+ 笔画重建空间网格。
+    final Map<InkStroke, List<InkStroke>> tileReplacements =
+        <InkStroke, List<InkStroke>>{};
+    final Set<InkStroke> removedAll = <InkStroke>{};
 
-    // 判断候选采样点是否落在当前橡皮的实际范围内。
-    bool isInside(InkPoint candidate) {
-      final double dx = (candidate.x - point.x) * size.width;
-      final double dy = (candidate.y - point.y) * size.height;
-      return dx * dx + dy * dy <= radiusSquared;
-    }
+    for (final (InkPoint point, Size size, double radius, EraserMode mode)
+        in samples) {
+      final candidates = _eraserBounds.candidates(point, size, radius);
+      if (candidates.isEmpty) continue;
+      final double radiusSquared = radius * radius;
 
-    // 判断笔画线段是否与擦除区域相交，避免只有端点命中才擦除的遗漏。
-    bool segmentHits(InkPoint a, InkPoint b) {
-      final double ax = a.x * size.width;
-      final double ay = a.y * size.height;
-      final double bx = b.x * size.width;
-      final double by = b.y * size.height;
-      final double px = point.x * size.width;
-      final double py = point.y * size.height;
-      final double vx = bx - ax;
-      final double vy = by - ay;
-      final double lengthSquared = vx * vx + vy * vy;
-      final double t = lengthSquared == 0
-          ? 0
-          : (((px - ax) * vx + (py - ay) * vy) / lengthSquared).clamp(0.0, 1.0);
-      final double dx = px - (ax + vx * t);
-      final double dy = py - (ay + vy * t);
-      return dx * dx + dy * dy <= radiusSquared;
-    }
-
-    // 对一条笔画执行当前擦除命中判定，先用边界排除再检查细节。
-    bool strokeHits(InkStroke stroke) {
-      if (stroke.points.any(isInside)) return true;
-      for (int j = 1; j < stroke.points.length; j++) {
-        if (segmentHits(stroke.points[j - 1], stroke.points[j])) return true;
-      }
-      return false;
-    }
-
-    // 倒序处理可安全地原地删除笔迹，也符合“上层内容先命中”的视觉顺序。
-    for (int i = strokes.length - 1; i >= 0; i--) {
-      final InkStroke stroke = strokes[i];
-      if (eraseHighlighterOnly && stroke.kind != StrokeKind.highlighter) {
-        continue;
-      }
-      // 空间边界是廉价的粗筛；只有可能相交的笔迹才进入逐线段检测。
-      if (!_eraserBounds.canHit(stroke, point, size, radius)) continue;
-      final cuts =
-          mode == EraserMode.point &&
-              stroke.text == null &&
-              stroke.kind != StrokeKind.image
-          ? cutInkStrokeOutsideCircle(stroke, point, size, radius)
-          : null;
-      if (mode == EraserMode.point &&
-          stroke.text == null &&
-          stroke.kind != StrokeKind.image) {
-        if (cuts == null) continue;
-      } else if (!strokeHits(stroke)) {
-        continue;
-      }
-      before ??= _historyTransactionStart ?? _captureHistory();
-      changed = true;
-      _eraserBounds.remove(stroke);
-      if (mode == EraserMode.stroke ||
-          stroke.text != null ||
-          stroke.kind == StrokeKind.image) {
-        strokes.removeAt(i);
-        continue;
+      bool isInside(InkPoint candidate) {
+        final double dx = (candidate.x - point.x) * size.width;
+        final double dy = (candidate.y - point.y) * size.height;
+        return dx * dx + dy * dy <= radiusSquared;
       }
 
-      strokes
-        ..removeAt(i)
-        ..insertAll(i, cuts!);
+      bool segmentHits(InkPoint a, InkPoint b) {
+        final double ax = a.x * size.width;
+        final double ay = a.y * size.height;
+        final double bx = b.x * size.width;
+        final double by = b.y * size.height;
+        final double px = point.x * size.width;
+        final double py = point.y * size.height;
+        final double vx = bx - ax;
+        final double vy = by - ay;
+        final double lengthSquared = vx * vx + vy * vy;
+        final double t = lengthSquared == 0
+            ? 0
+            : (((px - ax) * vx + (py - ay) * vy) / lengthSquared).clamp(
+                0.0,
+                1.0,
+              );
+        final double dx = px - (ax + vx * t);
+        final double dy = py - (ay + vy * t);
+        return dx * dx + dy * dy <= radiusSquared;
+      }
+
+      bool strokeHits(InkStroke stroke) {
+        if (stroke.points.any(isInside)) return true;
+        for (int j = 1; j < stroke.points.length; j++) {
+          if (segmentHits(stroke.points[j - 1], stroke.points[j])) return true;
+        }
+        return false;
+      }
+
+      final Map<InkStroke, List<InkStroke>> stepReplacements =
+          <InkStroke, List<InkStroke>>{};
+      for (final InkStroke stroke in candidates) {
+        if (eraseHighlighterOnly && stroke.kind != StrokeKind.highlighter) {
+          continue;
+        }
+        if (!_eraserBounds.canHit(stroke, point, size, radius)) continue;
+        final bool usePointCut =
+            mode == EraserMode.point &&
+            stroke.text == null &&
+            stroke.kind != StrokeKind.image;
+        final List<InkStroke>? cuts = usePointCut
+            ? cutInkStrokeOutsideCircle(stroke, point, size, radius)
+            : null;
+        if (usePointCut) {
+          if (cuts == null) continue;
+        } else if (!strokeHits(stroke)) {
+          continue;
+        }
+        before ??= _historyTransactionStart ?? _captureHistory();
+        anyChanged = true;
+        if (stroke.kind == StrokeKind.image) imagesChanged = true;
+        stepReplacements[stroke] = usePointCut ? cuts! : const <InkStroke>[];
+      }
+
+      if (stepReplacements.isEmpty) continue;
+
+      // 单遍原地应用本次采样的全部删除/切分，避免多次 removeAt/insertAll 造成 O(K*N) 数组搬移。
+      if (stepReplacements.length == 1) {
+        final entry = stepReplacements.entries.single;
+        final int idx = strokes.indexOf(entry.key);
+        if (idx >= 0) {
+          if (entry.value.isEmpty) {
+            strokes.removeAt(idx);
+          } else {
+            strokes
+              ..removeAt(idx)
+              ..insertAll(idx, entry.value);
+          }
+        }
+      } else {
+        final List<InkStroke> next = <InkStroke>[];
+        for (final InkStroke s in strokes) {
+          final List<InkStroke>? rep = stepReplacements[s];
+          if (rep == null) {
+            next.add(s);
+          } else if (rep.isNotEmpty) {
+            next.addAll(rep);
+          }
+        }
+        strokes
+          ..clear()
+          ..addAll(next);
+      }
+
+      for (final entry in stepReplacements.entries) {
+        final oldStroke = entry.key;
+        final cuts = entry.value;
+        _eraserBounds.remove(oldStroke);
+        _strokeJsonCache.remove(oldStroke);
+        removedAll.add(oldStroke);
+        for (final cut in cuts) {
+          _eraserBounds.addIfIndexed(cut);
+        }
+        // 合并多采样链式切分：若本次擦除的 oldStroke 本身是本帧前一次采样切出来的临时片段，
+        // 则更新其根原笔画的替换结果，保持 tileReplacements 键始终属于切分前已在瓦片里的对象。
+        bool merged = false;
+        for (final root in tileReplacements.entries) {
+          final idx = root.value.indexOf(oldStroke);
+          if (idx >= 0) {
+            final updatedList = List<InkStroke>.of(root.value)
+              ..removeAt(idx)
+              ..insertAll(idx, cuts);
+            tileReplacements[root.key] = updatedList;
+            merged = true;
+            break;
+          }
+        }
+        if (!merged) {
+          tileReplacements[oldStroke] = cuts;
+        }
+      }
     }
-    if (changed) {
+
+    if (anyChanged) {
       if (selectedStrokes.isNotEmpty) {
-        final remaining = strokes.toSet();
-        selectedStrokes.removeWhere(
-          (selected) => !remaining.contains(selected),
-        );
+        selectedStrokes.removeWhere(removedAll.contains);
       }
       _commitHistoryChange(before!);
+      final int nextRevision = _committedRevision.value + 1;
+      final int nextStructureEpoch = _committedStructureEpoch + 1;
+      // 先利用尚在缓存里的旧笔画包围盒完成瓦片局部差分，再淘汰被删笔画的 Picture/边界缓存。
+      _tileCache.applyStrokeReplacements(
+        tileReplacements,
+        strokes,
+        nextRevision,
+        nextStructureEpoch,
+        _committedRenderCache,
+      );
+      _committedRenderCache.evict(removedAll);
+      _committedStructureEpoch = nextStructureEpoch;
+      if (imagesChanged) _imageRevision.value++;
       if (_historyTransactionStart != null) {
         // 手势中只刷新笔迹层；状态栏和保存队列在松手时更新一次。
-        _committedRevision.value++;
+        _committedRevision.value = nextRevision;
         _selectionChanged(notifyToolbar: false);
       } else {
-        _committedChanged(appendOnly: true);
+        finishTextRelocation();
+        _committedRevision.value = nextRevision;
         _selectionChanged();
         onCommitted();
       }
     }
-    return changed;
+    return anyChanged;
   }
 
   /// 开始套索并保存首点，结束时才根据闭合区域更新选择。

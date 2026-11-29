@@ -333,19 +333,30 @@ extension _FastInkNavigationUi on _FastInkHomeState {
         : saving || _doc.dirty
         ? colors.primary
         : colors.onSurfaceVariant;
+    final (String, bool) badgeState = (label, compact);
+    if (_lastSaveBadgeState != badgeState) {
+      _lastSaveBadgeState = badgeState;
+      _saveBadgeGeneration++;
+    }
+    final Key badgeKey = ValueKey<Object>((
+      'save',
+      label,
+      compact,
+      _saveBadgeGeneration,
+    ));
     return Tooltip(
       message: _doc.status,
       child: AnimatedSwitcher(
         duration: appMotionDuration(context, 180),
         child: compact
             ? SizedBox(
-                key: ValueKey<String>('save-$label-compact'),
+                key: badgeKey,
                 width: 34,
                 height: 34,
                 child: Icon(icon, color: color, size: 20),
               )
             : Chip(
-                key: ValueKey<String>('save-$label'),
+                key: badgeKey,
                 visualDensity: VisualDensity.compact,
                 avatar: Icon(icon, color: color, size: 17),
                 label: Text(label),

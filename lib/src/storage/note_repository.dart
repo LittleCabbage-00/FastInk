@@ -320,30 +320,16 @@ class NoteRepository {
       '${value.hour.toString().padLeft(2, '0')}${value.minute.toString().padLeft(2, '0')}';
 
   /// 先写完整临时笔迹文件，再维护上一个有效版本并替换目标，失败不能把半份 JSON 当成保存成功。
-  Future<void> _writeAtomically(String destination, PageInk ink) async {
-    final String contents = await Isolate.run<String>(
-      () => jsonEncode(ink.toJson()),
-    );
-    final File target = File(destination);
-    final File temporary = File(
-      '$destination.${DateTime.now().microsecondsSinceEpoch}.tmp',
-    );
-    final File previous = File('$destination.previous');
-    await target.parent.create(recursive: true);
-    await temporary.writeAsString(contents, flush: true);
+  /// 编码与磁盘落盘均在后台隔离线程执行，避免大 JSON 字符串跨线程回传及阻塞界面线程。
+  Future<void> _writeAtomically(String destination, PageInk ink) =>
+      _runWriteAtomically(destination, ink);
 
-    if (await previous.exists()) await previous.delete();
-    if (await target.exists()) await target.rename(previous.path);
-    try {
-      await temporary.rename(target.path);
-      if (await previous.exists()) await previous.delete();
-    } catch (_) {
-      if (!await target.exists() && await previous.exists()) {
-        await previous.rename(target.path);
-      }
-      rethrow;
-    }
-  }
+  /// 在后台隔离线程把增量负载拼装为与 PageInk.toJson 等价的 JSON 并原子写入磁盘，
+  /// 返回本次新编码的笔画 JSON 片段供上层缓存复用。
+  Future<Map<int, String>> _writePayloadAtomically(
+    String destination,
+    PageInkSavePayload payload,
+  ) => _runWritePayloadAtomically(destination, payload);
 
   /// 按文稿身份和稳定 originalPage 构造页面笔迹文件位置，不使用会重排的显示索引。
   String _inkPath(NoteDocument document, NotePage page) {
@@ -433,4 +419,59 @@ class _IndexedFile {
   /// 复制文件索引项并替换解析出的页号，原路径和名称保持不变。
   _IndexedFile withPageNumber(int value) =>
       _IndexedFile(path: path, name: name, pageNumber: value);
+}
+
+/// 顶层隔离线程入口：不捕获 NoteRepository 实例，避免跨 Isolate 发送不可传输字段。
+Future<void> _runWriteAtomically(String destination, PageInk ink) =>
+    Isolate.run<void>(
+      () => _writeJsonAtomicallySync(destination, jsonEncode(ink.toJson())),
+    );
+
+/// 顶层增量保存入口：在后台隔离线程拼装 JSON 并原子落盘，仅回传本次新编码的片段。
+Future<Map<int, String>> _runWritePayloadAtomically(
+  String destination,
+  PageInkSavePayload payload,
+) => Isolate.run<Map<int, String>>(() {
+  final newlyEncoded = <int, String>{};
+  final buffer = StringBuffer('{"version":')
+    ..write(PageInk.currentVersion)
+    ..write(',"updatedAt":')
+    ..write(jsonEncode(payload.updatedAt.toUtc().toIso8601String()))
+    ..write(',"strokes":[');
+  for (var i = 0; i < payload.cachedJson.length; i++) {
+    if (i > 0) buffer.write(',');
+    String? fragment = payload.cachedJson[i];
+    if (fragment == null) {
+      final stroke = payload.uncachedStrokes[i]!;
+      fragment = jsonEncode(stroke.toJson());
+      newlyEncoded[i] = fragment;
+    }
+    buffer.write(fragment);
+  }
+  buffer.write(']}');
+  _writeJsonAtomicallySync(destination, buffer.toString());
+  return newlyEncoded;
+});
+
+/// 在隔离线程内执行临时文件写入、.previous 备份与原子重命名，失败时尽力恢复上一份有效文件。
+void _writeJsonAtomicallySync(String destination, String contents) {
+  final File target = File(destination);
+  final File temporary = File(
+    '$destination.${DateTime.now().microsecondsSinceEpoch}.tmp',
+  );
+  final File previous = File('$destination.previous');
+  target.parent.createSync(recursive: true);
+  temporary.writeAsStringSync(contents, flush: true);
+
+  if (previous.existsSync()) previous.deleteSync();
+  if (target.existsSync()) target.renameSync(previous.path);
+  try {
+    temporary.renameSync(target.path);
+    if (previous.existsSync()) previous.deleteSync();
+  } catch (_) {
+    if (!target.existsSync() && previous.existsSync()) {
+      previous.renameSync(target.path);
+    }
+    rethrow;
+  }
 }

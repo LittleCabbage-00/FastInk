@@ -35,12 +35,18 @@ extension InkControllerEditing on InkController {
         )
         .toList();
     strokes.addAll(pasted);
+    for (final s in pasted) {
+      _eraserBounds.addIfIndexed(s);
+    }
     selectedStrokes
       ..clear()
       ..addAll(pasted);
     lassoPoints.clear();
     _commitHistoryChange(before);
-    _committedChanged(appendOnly: true);
+    _committedChanged(
+      appendOnly: true,
+      imagesChanged: pasted.any((s) => s.kind == StrokeKind.image),
+    );
     _selectionChanged();
     onCommitted();
   }
@@ -68,7 +74,11 @@ extension InkControllerEditing on InkController {
       ..clear()
       ..addAll(ordered);
     _commitHistoryChange(before);
-    _committedChanged(appendOnly: true);
+    _committedChanged(
+      appendOnly: true,
+      structureChanged: true,
+      imagesChanged: selected.any((s) => s.kind == StrokeKind.image),
+    );
     onCommitted();
   }
 
@@ -95,7 +105,7 @@ extension InkControllerEditing on InkController {
         ..add(replacement);
     }
     _commitHistoryChange(before);
-    _committedChanged(appendOnly: true);
+    _committedChanged(appendOnly: true, structureChanged: true);
     _selectionChanged();
     onCommitted();
   }

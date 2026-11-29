@@ -201,7 +201,7 @@ extension _FastInkDocumentPage on _FastInkHomeState {
                       ? FilterQuality.low
                       : FilterQuality.high,
                   strokes: _ink.strokes,
-                  repaint: _ink.committedRepaint,
+                  repaint: _ink.imageRepaint,
                   resolvePath: (String asset) =>
                       _repository.resolveEmbeddedImagePath(document, asset),
                 ),

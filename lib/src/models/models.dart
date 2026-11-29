@@ -312,5 +312,25 @@ class PageInk {
   }
 }
 
+/// 增量保存负载：已缓存的历史笔画以不可变 JSON 片段直接复用，仅新笔画或已修改笔画
+/// 携带需要后台编码的独立副本，避免密集页面在每次自动保存时反复深拷贝整页十万个点。
+class PageInkSavePayload {
+  /// 创建带已编码片段列表与未编码笔画副本的保存负载。
+  const PageInkSavePayload({
+    required this.updatedAt,
+    required this.cachedJson,
+    required this.uncachedStrokes,
+  });
+
+  /// updatedAt：本次快照对应的保存时间。
+  final DateTime updatedAt;
+
+  /// cachedJson：与当前笔画一一对应的已编码 JSON 片段列表，尚未编码的槽位为 null。
+  final List<String?> cachedJson;
+
+  /// uncachedStrokes：下标到尚未缓存 JSON 的独立笔画副本，由后台隔离线程编码。
+  final Map<int, InkStroke> uncachedStrokes;
+}
+
 /// 把持久 32 位 ARGB 整数转换为 Flutter Color，不改变颜色通道语义。
 Color colorFromArgb(int value) => Color(value);

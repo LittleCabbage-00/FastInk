@@ -123,10 +123,17 @@ extension InkControllerTransform on InkController {
       }
     }
     _selectionChangedDuringDrag = true;
+    final bool hasImage = selectedStrokes.any(
+      (s) => s.kind == StrokeKind.image,
+    );
     for (final stroke in selectedStrokes) {
       _eraserBounds.remove(stroke);
     }
+    _eraserBounds.clear();
+    _committedStructureEpoch++;
     _committedRenderCache.invalidate(selectedStrokes);
+    _invalidateStrokeJson(selectedStrokes);
+    if (hasImage) _imageRevision.value++;
     _committedRevision.value++;
     _selectionChanged(notifyToolbar: false);
   }
@@ -182,12 +189,19 @@ extension InkControllerTransform on InkController {
           }),
         );
     }
+    final bool hasImage = selectedStrokes.any(
+      (s) => s.kind == StrokeKind.image,
+    );
+    _committedStructureEpoch++;
     _committedRenderCache.invalidate(selectedStrokes);
+    _invalidateStrokeJson(selectedStrokes);
+    if (hasImage) _imageRevision.value++;
     _committedRevision.value++;
     _commitHistoryChange(before);
     for (final stroke in selectedStrokes) {
       _eraserBounds.remove(stroke);
     }
+    _eraserBounds.clear();
     _selectionChanged();
     onCommitted();
   }
@@ -195,11 +209,18 @@ extension InkControllerTransform on InkController {
   /// 移除全部选中对象，清空选择并提交一次历史。
   void deleteSelection() {
     if (selectedStrokes.isEmpty) return;
+    final bool hasImage = selectedStrokes.any(
+      (s) => s.kind == StrokeKind.image,
+    );
     final _InkHistorySnapshot before = _captureHistory();
     strokes.removeWhere(selectedStrokes.contains);
     selectedStrokes.clear();
     _commitHistoryChange(before);
-    _committedChanged(appendOnly: true);
+    _committedChanged(
+      appendOnly: true,
+      structureChanged: true,
+      imagesChanged: hasImage,
+    );
     _selectionChanged();
     onCommitted();
   }

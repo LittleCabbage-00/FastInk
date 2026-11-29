@@ -90,6 +90,26 @@ extension NoteInkOperations on NoteRepository {
     _saveQueues[key] = current;
     return current;
   }
+
+  /// 使用增量保存负载按页串行落盘：已缓存笔画直接复用 JSON 片段，仅对未编码笔画在后台编码，
+  /// 并返回本次新编码的下标映射供调用方回填缓存，全过程不在界面线程复制十万点或同步刷盘。
+  Future<Map<int, String>> savePageInkPayload(
+    NoteDocument document,
+    NotePage page,
+    PageInkSavePayload payload,
+  ) {
+    final String key = '${document.id}:${page.originalPage}';
+    final Future<void> previous = _saveQueues[key] ?? Future<void>.value();
+    late final Future<Map<int, String>> current;
+    current = previous
+        .catchError((Object _) {})
+        .then((_) => _writePayloadAtomically(_inkPath(document, page), payload))
+        .whenComplete(() {
+          if (identical(_saveQueues[key], current)) _saveQueues.remove(key);
+        });
+    _saveQueues[key] = current;
+    return current;
+  }
 }
 
 /// 只发送路径与旧格式换算基准；不捕获仓库实例或尚未完成的保存 Future。

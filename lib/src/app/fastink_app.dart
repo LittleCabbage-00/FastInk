@@ -485,6 +485,15 @@ class _FastInkHomeState extends State<FastInkHome>
   Future<void> _sidebarInkChain = Future<void>.value();
 
   // ━━━━ 运行时标志 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  /// _lastInkUiSignature：上次同步到首页 UI 的笔迹工具栏/选区状态签名，连续落笔未改变按钮状态时跳过整页 setState。
+  Object? _lastInkUiSignature;
+
+  /// _lastSaveBadgeState：保存徽章上次显示的 (文案, 紧凑模式) 组合，配合递增代次避免 AnimatedSwitcher 快速往返切换时发生重复 Key 冲突。
+  (String, bool)? _lastSaveBadgeState;
+
+  /// _saveBadgeGeneration：保存徽章状态真正切换时递增的过渡编号。
+  int _saveBadgeGeneration = 0;
+
   /// _lastPenEvent：最近侧键动作的可读诊断文本，只用于反馈，不驱动实际工具状态。
   String _lastPenEvent = tr('尚未检测到笔侧键');
 

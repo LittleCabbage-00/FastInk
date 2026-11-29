@@ -105,6 +105,16 @@ class _InkLayerState extends State<InkLayer> {
   /// _pendingTransform：等待下一显示帧应用的最新变换点和页面尺寸。
   (InkPoint, Size)? _pendingTransform;
 
+  /// _eraseFrame：尚未执行的橡皮帧回调编号，把同一显示帧内的多个 120–240Hz 触笔采样合并为一次批量擦除。
+  int? _eraseFrame;
+
+  /// _pendingEraseSamples：当前帧积累的橡皮路径采样点，保留全部轨迹点不漏擦，抬笔或切换工具前立即冲刷。
+  final List<(InkPoint, Size, double, EraserMode)> _pendingEraseSamples =
+      <(InkPoint, Size, double, EraserMode)>[];
+
+  /// _lastQueuedErasePx：上次入队的橡皮局部像素位置，过滤不足 1.5px 的笔尖抖动。
+  Offset? _lastQueuedErasePx;
+
   /// 在下一显示帧应用已合并的最新选区变换，避免一个屏幕帧处理多次昂贵几何修改。
   void _flushTransform() {
     if (_transformFrame != null) {
@@ -116,6 +126,41 @@ class _InkLayerState extends State<InkLayer> {
     if (pending != null) {
       widget.controller.updateSelectionTransform(pending.$1, pending.$2);
     }
+  }
+
+  /// 立即执行当前积累的橡皮采样批次，抬笔、切换侧键或取消手势前必须调用以免丢失尾部路径。
+  void _flushErase() {
+    if (_eraseFrame != null) {
+      WidgetsBinding.instance.cancelFrameCallbackWithId(_eraseFrame!);
+      _eraseFrame = null;
+    }
+    if (_pendingEraseSamples.isEmpty) return;
+    final batch = List<(InkPoint, Size, double, EraserMode)>.of(
+      _pendingEraseSamples,
+      growable: false,
+    );
+    _pendingEraseSamples.clear();
+    widget.controller.eraseBatch(batch);
+  }
+
+  /// 将高频橡皮移动采样合并到每显示帧一次批量提交，保留完整移动轨迹且过滤微小抖动。
+  void _queueErase(
+    InkPoint point,
+    Size size,
+    double radius,
+    EraserMode mode,
+    Offset localPosition,
+  ) {
+    final prev = _lastQueuedErasePx;
+    if (prev != null && (localPosition - prev).distanceSquared < 2.25) {
+      return;
+    }
+    _lastQueuedErasePx = localPosition;
+    _pendingEraseSamples.add((point, size, radius, mode));
+    _eraseFrame ??= WidgetsBinding.instance.scheduleFrameCallback((_) {
+      _eraseFrame = null;
+      _flushErase();
+    });
   }
 
   /// 记录最新变换点并安排至多一个帧回调；输入点采样不因此降频。
@@ -340,6 +385,7 @@ class _InkLayerState extends State<InkLayer> {
       _flushTransform();
       widget.controller.finishSelectionTransform();
     } else if (_erasing) {
+      _flushErase();
       widget.controller.finishEraseGesture();
     } else if (!_erasing) {
       // 侧键晚到时撤销已生成的钢笔点，再切换手势。
@@ -502,6 +548,7 @@ class _InkLayerState extends State<InkLayer> {
       // 延迟历史快照，只有实际擦到内容时才复制；空擦不会制造撤销记录。
       // deferSnapshot: true 让控制器记住事务起点，如果最终没有擦到任何笔画，
       // 就不会产生撤销记录，避免空操作污染撤销栈。
+      _lastQueuedErasePx = event.localPosition;
       widget.controller.beginHistoryTransaction(deferSnapshot: true);
       widget.controller.eraseAt(
         point,
@@ -579,11 +626,12 @@ class _InkLayerState extends State<InkLayer> {
     } else if (_selectionTransform != null) {
       _queueTransform(point, size);
     } else if (_erasing) {
-      widget.controller.eraseAt(
+      _queueErase(
         point,
         size,
         widget.eraserSize,
         _eraserMode(event),
+        event.localPosition,
       );
     } else if (_shaping) {
       widget.controller.updateShape(point, widget.shapeType);
@@ -616,8 +664,12 @@ class _InkLayerState extends State<InkLayer> {
     } else if (!_erasing) {
       widget.controller.finish();
     }
-    // 结束手势后统一提交历史、保存通知和工具栏刷新。
-    if (_erasing) widget.controller.finishEraseGesture();
+    // 结束手势后先冲刷本帧残留的橡皮采样，再统一提交历史、保存通知和工具栏刷新。
+    if (_erasing) {
+      _flushErase();
+      widget.controller.finishEraseGesture();
+    }
+    _lastQueuedErasePx = null;
     _activePointer = null;
     _activePointerKind = null;
     _lastInkPoint = null;
@@ -663,6 +715,7 @@ class _InkLayerState extends State<InkLayer> {
               if (event.pointer == _activePointer) {
                 widget.controller.cancel();
                 if (_erasing) {
+                  _flushErase();
                   widget.controller.finishEraseGesture();
                 } else {
                   widget.controller.finishHistoryTransaction(commit: false);
@@ -675,14 +728,17 @@ class _InkLayerState extends State<InkLayer> {
               children: <Widget>[
                 // 已提交笔迹、活动笔迹和选区分层重绘。落笔移动时不必重画
                 // 整页旧笔迹，选区菜单变化也不会污染页面位图缓存。
-                _displayInk(
-                  widget.retainCommittedLayers
-                      ? _CommittedInkLayers(
-                          controller: widget.controller,
-                          strokes: widget.controller.strokes,
-                          paperDark: widget.paperDark,
-                        )
-                      : RepaintBoundary(
+                // 分块静态层与活动笔迹层自行把 displayFilter 附着在绘制 Paint 上，
+                // 避免深色阅读滤镜对整页画布分配数十 MB 离屏 saveLayer。
+                widget.retainCommittedLayers
+                    ? _CommittedInkLayers(
+                        controller: widget.controller,
+                        strokes: widget.controller.strokes,
+                        paperDark: widget.paperDark,
+                        displayFilter: widget.displayFilter,
+                      )
+                    : _displayInk(
+                        RepaintBoundary(
                           child: CustomPaint(
                             painter: _CommittedInkPainter(
                               widget.controller,
@@ -691,19 +747,17 @@ class _InkLayerState extends State<InkLayer> {
                             isComplex: true,
                           ),
                         ),
-                  widget.displayFilter,
-                ),
-                _displayInk(
-                  RepaintBoundary(
-                    child: CustomPaint(
-                      painter: _ActiveInkPainter(
-                        widget.controller,
-                        widget.paperDark,
+                        widget.displayFilter,
                       ),
-                      willChange: true,
+                RepaintBoundary(
+                  child: CustomPaint(
+                    painter: _ActiveInkPainter(
+                      widget.controller,
+                      widget.paperDark,
+                      displayFilter: widget.displayFilter,
                     ),
+                    willChange: true,
                   ),
-                  widget.displayFilter,
                 ),
                 RepaintBoundary(
                   child: CustomPaint(
@@ -741,12 +795,16 @@ class _InkLayerState extends State<InkLayer> {
     );
   }
 
-  /// 取消选区变换、自动拉直和激光尾迹回调，释放橡皮光标状态。
+  /// 取消选区变换、橡皮合帧、自动拉直和激光尾迹回调，释放橡皮光标状态。
   @override
   void dispose() {
     if (_transformFrame != null) {
       WidgetsBinding.instance.cancelFrameCallbackWithId(_transformFrame!);
     }
+    if (_eraseFrame != null) {
+      WidgetsBinding.instance.cancelFrameCallbackWithId(_eraseFrame!);
+    }
+    _pendingEraseSamples.clear();
     _cursorPosition.dispose();
     _straightenTimer?.cancel();
     _laserTicker?.cancel();

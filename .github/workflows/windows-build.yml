@@ -66,3 +66,35 @@ jobs:
           name: build-logs-${{ matrix.arch }}
           path: build/reports/
           if-no-files-found: ignore
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download verified packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "${{ github.run_id }}" \
+            --repo "${{ github.repository }}" \
+            --dir release-assets \
+            --pattern "FastInk-windows-*"
+          ls -la release-assets/*/*
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/*/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" release-assets/*/* \
+              --repo "${{ github.repository }}" \
+              --title "FastInk $TAG" \
+              --generate-notes
+          fi

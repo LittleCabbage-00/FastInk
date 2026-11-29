@@ -179,6 +179,7 @@ extension InkControllerDrawing on InkController {
     // 一次落笔只生成一条撤销记录；移动过程不重复复制整页历史。
     final _InkHistorySnapshot before = _captureHistory();
     strokes.add(active);
+    _eraserBounds.addIfIndexed(active);
     _commitHistoryChange(before);
     activeStroke = null;
     _clearActivePathCache();
@@ -269,6 +270,7 @@ extension InkControllerDrawing on InkController {
     );
     final _InkHistorySnapshot before = _captureHistory();
     strokes.add(stroke);
+    _eraserBounds.addIfIndexed(stroke);
     selectedStrokes
       ..clear()
       ..add(stroke);
@@ -319,11 +321,12 @@ extension InkControllerDrawing on InkController {
     );
     final _InkHistorySnapshot before = _captureHistory();
     strokes.add(stroke);
+    _eraserBounds.addIfIndexed(stroke);
     selectedStrokes
       ..clear()
       ..add(stroke);
     _commitHistoryChange(before);
-    _committedChanged(appendOnly: true);
+    _committedChanged(appendOnly: true, imagesChanged: true);
     _selectionChanged();
     onCommitted();
   }
@@ -456,7 +459,7 @@ extension InkControllerDrawing on InkController {
         ..add(updated);
     }
     _commitHistoryChange(before);
-    _committedChanged(appendOnly: true);
+    _committedChanged(appendOnly: true, structureChanged: true);
     _selectionChanged();
     onCommitted();
   }

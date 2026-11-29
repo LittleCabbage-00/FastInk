@@ -32,14 +32,113 @@ class _InkLassoIndex {
 }
 
 class _InkStrokeBoundsCache {
+  /// _gridDim：橡皮命中的归一化空间网格边长（16×16=256 格），把 O(N) 全页扫描降到局部几格。
+  static const int _gridDim = 16;
+
   /// _bounds：按笔画对象缓存的归一化几何边界，先排除不可能命中的笔画。
   final Map<InkStroke, Rect> _bounds = <InkStroke, Rect>{};
 
-  /// 清空笔画边界缓存，结构变化后不得继续用旧边界排除命中。
-  void clear() => _bounds.clear();
+  /// _grid：归一化 [0, 1]² 页面上的 16×16 空间桶，按需懒建并随新增/擦除增量维护。
+  final List<List<InkStroke>> _grid = List<List<InkStroke>>.generate(
+    _gridDim * _gridDim,
+    (_) => <InkStroke>[],
+    growable: false,
+  );
 
-  /// 仅移除指定笔画的旧边界缓存。
-  void remove(InkStroke stroke) => _bounds.remove(stroke);
+  /// _strokeCells：记录每条已入网笔画所在的桶范围 (minX, minY, maxX, maxY)，删除时只清理对应桶。
+  final Map<InkStroke, (int, int, int, int)> _strokeCells =
+      <InkStroke, (int, int, int, int)>{};
+
+  /// _indexed：当前空间网格是否与控制器笔画集合同步。
+  bool _indexed = false;
+
+  /// _queryStamp / _seen：用于多格查询去重而不必每次分配 HashSet。
+  int _queryStamp = 0;
+  final Map<InkStroke, int> _seen = <InkStroke, int>{};
+
+  /// 是否已建立空间网格索引，供新增笔画决定是否同步增量插入。
+  bool get isIndexed => _indexed;
+
+  /// 清空笔画边界缓存与空间网格，结构大幅变化后不得继续用旧边界排除命中。
+  void clear() {
+    _bounds.clear();
+    if (_indexed) {
+      for (final bucket in _grid) {
+        bucket.clear();
+      }
+      _strokeCells.clear();
+      _seen.clear();
+      _indexed = false;
+    }
+  }
+
+  /// 懒建 16×16 空间网格，只在首次擦除或网格失效后执行一次 O(N) 建表。
+  void ensureIndexed(List<InkStroke> strokes) {
+    if (_indexed) return;
+    _indexed = true;
+    for (final stroke in strokes) {
+      _insertIntoGrid(stroke);
+    }
+  }
+
+  /// 向已建立的空间网格增量追加单条笔画（O(1)），未建网时不做多余工作。
+  void addIfIndexed(InkStroke stroke) {
+    if (!_indexed) return;
+    _insertIntoGrid(stroke);
+  }
+
+  /// 仅移除指定笔画的旧边界缓存与对应空间桶条目，避免擦除每笔都重建整页索引。
+  void remove(InkStroke stroke) {
+    _bounds.remove(stroke);
+    _seen.remove(stroke);
+    final range = _strokeCells.remove(stroke);
+    if (range == null) return;
+    for (var y = range.$2; y <= range.$4; y++) {
+      final row = y * _gridDim;
+      for (var x = range.$1; x <= range.$3; x++) {
+        _grid[row + x].remove(stroke);
+      }
+    }
+  }
+
+  void _insertIntoGrid(InkStroke stroke) {
+    if (stroke.points.isEmpty || _strokeCells.containsKey(stroke)) return;
+    final box = bounds(stroke);
+    final minX = (box.left * _gridDim).floor().clamp(0, _gridDim - 1);
+    final maxX = (box.right * _gridDim).floor().clamp(0, _gridDim - 1);
+    final minY = (box.top * _gridDim).floor().clamp(0, _gridDim - 1);
+    final maxY = (box.bottom * _gridDim).floor().clamp(0, _gridDim - 1);
+    _strokeCells[stroke] = (minX, minY, maxX, maxY);
+    for (var y = minY; y <= maxY; y++) {
+      final row = y * _gridDim;
+      for (var x = minX; x <= maxX; x++) {
+        _grid[row + x].add(stroke);
+      }
+    }
+  }
+
+  /// 返回与橡皮圆包围盒相交的空间桶内候选笔画（已去重），密集页上只检查局部几十笔而非整页数千笔。
+  List<InkStroke> candidates(InkPoint point, Size size, double radius) {
+    final double rx = radius / size.width;
+    final double ry = radius / size.height;
+    final int minX = ((point.x - rx) * _gridDim).floor().clamp(0, _gridDim - 1);
+    final int maxX = ((point.x + rx) * _gridDim).floor().clamp(0, _gridDim - 1);
+    final int minY = ((point.y - ry) * _gridDim).floor().clamp(0, _gridDim - 1);
+    final int maxY = ((point.y + ry) * _gridDim).floor().clamp(0, _gridDim - 1);
+    final result = <InkStroke>[];
+    final stamp = ++_queryStamp;
+    for (var y = minY; y <= maxY; y++) {
+      final row = y * _gridDim;
+      for (var x = minX; x <= maxX; x++) {
+        for (final stroke in _grid[row + x]) {
+          if (_seen[stroke] == stamp) continue;
+          _seen[stroke] = stamp;
+          result.add(stroke);
+        }
+      }
+    }
+    return result;
+  }
 
   /// 返回或计算笔画的归一化边界，缓存只对未修改的对象有效。
   Rect bounds(InkStroke stroke) => _bounds.putIfAbsent(stroke, () {

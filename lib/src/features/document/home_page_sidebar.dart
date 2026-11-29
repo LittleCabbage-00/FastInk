@@ -282,10 +282,9 @@ extension _FastInkPageSidebar on _FastInkHomeState {
                                                 Rect pageRect,
                                               ) => EmbeddedImageLayer(
                                                 strokes: previewStrokes,
-                                                // 和主画布一样订阅提交通知，
-                                                // 拖动图片选区时缩略图跟手。
+                                                // 仅订阅嵌入图片变化，避免普通落笔也触发图片层扫描整页笔画。
                                                 repaint: liveNow
-                                                    ? _ink.committedRepaint
+                                                    ? _ink.imageRepaint
                                                     : null,
                                                 // 按缩略图实际宽度解码，否则
                                                 // 每张嵌入图都按原图分辨率

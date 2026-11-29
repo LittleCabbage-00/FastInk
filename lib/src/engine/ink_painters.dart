@@ -56,7 +56,7 @@ class _CommittedInkPainter extends CustomPainter {
 /// 绘制当前正在书写的一条笔迹，避免每个采样点重画历史内容。
 class _ActiveInkPainter extends CustomPainter {
   /// 只订阅当前活动笔迹版本，新增采样通过增量 Path 显示。
-  _ActiveInkPainter(this.controller, this.paperDark)
+  _ActiveInkPainter(this.controller, this.paperDark, {this.displayFilter})
     : super(repaint: controller.activeRepaint);
 
   /// controller：该组件或绘制层使用的控制器，由构造方传入，具体内容遵循声明类型。
@@ -65,20 +65,41 @@ class _ActiveInkPainter extends CustomPainter {
   /// 活动笔迹沿用已提交笔迹的纸色对比策略。
   final bool? paperDark;
 
+  /// 深色阅读显示滤镜；对不透明钢笔直接附着在 Paint 上，避免 120Hz 落笔触发整页 saveLayer。
+  final ColorFilter? displayFilter;
+
   /// 绘制正在输入的笔迹和移动中的文本框。
   @override
   void paint(Canvas canvas, Size size) {
-    _paintTextRelocation(canvas, size, controller, paperDark);
+    final bool relocating = controller.isTextRelocating;
+    if (relocating) {
+      if (displayFilter != null) {
+        canvas.saveLayer(
+          Offset.zero & size,
+          Paint()..colorFilter = displayFilter,
+        );
+      }
+      _paintTextRelocation(canvas, size, controller, paperDark);
+      if (displayFilter != null) canvas.restore();
+    }
     final InkStroke? active = controller.activeStroke;
     if (active != null) {
-      _paintActiveInkStroke(canvas, size, controller, active, paperDark);
+      _paintActiveInkStroke(
+        canvas,
+        size,
+        controller,
+        active,
+        paperDark,
+        displayFilter: displayFilter,
+      );
     }
   }
 
-  /// 活动笔迹变化由控制器通知，此处检查纸色变化。
+  /// 活动笔迹变化由控制器通知，此处检查纸色或显示滤镜变化。
   @override
   bool shouldRepaint(covariant _ActiveInkPainter oldDelegate) =>
-      oldDelegate.paperDark != paperDark;
+      oldDelegate.paperDark != paperDark ||
+      oldDelegate.displayFilter != displayFilter;
 }
 
 /// 增量记录钢笔的活动笔迹。线段按四分之一像素的压感宽度归入 Path，
@@ -88,16 +109,20 @@ void _paintActiveInkStroke(
   Size size,
   InkController controller,
   InkStroke stroke,
-  bool? paperDark,
-) {
+  bool? paperDark, {
+  ColorFilter? displayFilter,
+}) {
+  final Color resolvedColor = _displayStrokeColor(stroke, paperDark);
   if (stroke.kind != StrokeKind.pen || stroke.points.length < 2) {
     controller._clearActivePathCache();
-    _paintInkStroke(
-      canvas,
-      size,
-      stroke,
-      color: _displayStrokeColor(stroke, paperDark),
-    );
+    if (displayFilter != null) {
+      canvas.saveLayer(
+        Offset.zero & size,
+        Paint()..colorFilter = displayFilter,
+      );
+    }
+    _paintInkStroke(canvas, size, stroke, color: resolvedColor);
+    if (displayFilter != null) canvas.restore();
     return;
   }
   final int cachedCount = controller._activePathPointCount;
@@ -124,19 +149,28 @@ void _paintActiveInkStroke(
     .._activePathStroke = stroke
     .._activePathPointCount = stroke.points.length
     .._activePathLastPoint = stroke.points.last;
+  final bool needsLayer =
+      displayFilter != null &&
+      (stroke.penStyle == PenStyle.pencil || resolvedColor.a < 1);
+  if (needsLayer) {
+    canvas.saveLayer(Offset.zero & size, Paint()..colorFilter = displayFilter);
+  }
   final Paint paint = Paint()
-    ..color = _displayStrokeColor(stroke, paperDark)
+    ..color = stroke.penStyle == PenStyle.pencil
+        ? resolvedColor.withAlpha(205)
+        : resolvedColor
     ..style = PaintingStyle.stroke
     ..strokeCap = StrokeCap.round
     ..strokeJoin = StrokeJoin.round
     ..isAntiAlias = true;
-  if (stroke.penStyle == PenStyle.pencil) {
-    paint.color = paint.color.withAlpha(205);
+  if (displayFilter != null && !needsLayer) {
+    paint.colorFilter = displayFilter;
   }
   for (final MapEntry<int, Path> entry in controller._activePaths.entries) {
     paint.strokeWidth = entry.key / 4;
     canvas.drawPath(entry.value, paint);
   }
+  if (needsLayer) canvas.restore();
 }
 
 /// 比较两采样点的位置与压力，避免把同位置但压力不同的点误当重复。
@@ -268,6 +302,31 @@ class _EraserCursorPainter extends CustomPainter {
   _EraserCursorPainter({required this.position, required this.radius})
     : super(repaint: position);
 
+  /// _labelCache：按四舍五入后的橡皮直径缓存已排版的 TextPainter，避免 240Hz 移动逐帧重跑文本排版并泄漏原生段落。
+  static final Map<int, TextPainter> _labelCache = <int, TextPainter>{};
+
+  static TextPainter _labelForDiameter(int diameter) {
+    final existing = _labelCache[diameter];
+    if (existing != null) return existing;
+    if (_labelCache.length >= 32) {
+      final oldestKey = _labelCache.keys.first;
+      _labelCache.remove(oldestKey)?.dispose();
+    }
+    final painter = TextPainter(
+      text: TextSpan(
+        text: '$diameter',
+        style: const TextStyle(
+          color: Color(0xff1f5eae),
+          fontSize: 10,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    _labelCache[diameter] = painter;
+    return painter;
+  }
+
   /// position：橡皮光标的悬停位置通知器，null 表示隐藏光标。
   final ValueNotifier<Offset?> position;
 
@@ -295,17 +354,7 @@ class _EraserCursorPainter extends CustomPainter {
         ..strokeWidth = 1.6
         ..isAntiAlias = true,
     );
-    final TextPainter text = TextPainter(
-      text: TextSpan(
-        text: '${(radius * 2).round()}',
-        style: const TextStyle(
-          color: Color(0xff1f5eae),
-          fontSize: 10,
-          fontWeight: FontWeight.w700,
-        ),
-      ),
-      textDirection: TextDirection.ltr,
-    )..layout();
+    final TextPainter text = _labelForDiameter((radius * 2).round());
     text.paint(canvas, point - Offset(text.width / 2, text.height / 2));
   }
 

@@ -18,6 +18,7 @@ extension InkTextRelocation on InkController {
     _relocationBackground = strokes
         .where((s) => !identical(s, target))
         .toList();
+    _committedStructureEpoch++;
     _committedRevision.value++;
     _activeChanged();
     _selectionChanged();
@@ -37,6 +38,7 @@ extension InkTextRelocation on InkController {
     _relocationFrom = const [];
     _relocationBackground = null;
     _relocationProgress = 1;
+    _committedStructureEpoch++;
     _committedRevision.value++;
     _activeChanged();
     _selectionChanged();

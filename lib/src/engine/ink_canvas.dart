@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -187,7 +188,25 @@ class InkController extends ChangeNotifier {
   /// _viewRevision：相机可见区域或栅格密度变化的版本，只通知依赖视口的显示层。
   final ValueNotifier<int> _viewRevision = ValueNotifier<int>(0);
 
-  /// _visiblePageRect：当前可见页面区域，使用页面逻辑坐标并按瓦片边界取整。
+  /// _imageRevision：嵌入图片集合或变换变化的版本，供 EmbeddedImageLayer 独立监听，
+  /// 避免普通落笔也触发嵌入图层的全页笔画遍历与组件重建。
+  final ValueNotifier<int> _imageRevision = ValueNotifier<int>(0);
+
+  /// _committedStructureEpoch：非尾部追加的结构变更代次（换页、擦除、撤销、变换、重排等），
+  /// 仅尾部追加时保持不变，使瓦片布局与增量光栅化可安全执行 O(1) 追加。
+  int _committedStructureEpoch = 0;
+
+  /// _strokeJsonCache：按笔画身份缓存的已编码 JSON 片段，仅用于加速密集页自动保存；
+  /// 原位修改点列或换页时主动失效。
+  final Map<InkStroke, String> _strokeJsonCache = <InkStroke, String>{};
+
+  /// _strokeJsonVersions：每个笔画的点列原位修改版本号，防止异步回填覆盖新坐标。
+  final Map<InkStroke, int> _strokeJsonVersions = <InkStroke, int>{};
+
+  /// _strokeJsonEpoch：整页切换或清空时递增，作废在途保存回填的旧页 JSON 片段。
+  int _strokeJsonEpoch = 0;
+
+  /// _visiblePageRect：当前可见页面区域（含适量缓冲边界），使用页面逻辑坐标并按瓦片边界取整。
   Rect? _visiblePageRect;
 
   /// _rasterViewScale：当前屏幕瓦片的栅格密度，综合视图比例、设备像素比与预算。
@@ -203,21 +222,42 @@ class InkController extends ChangeNotifier {
   double get _tileExtent =>
       _inkTileExtent(_rasterViewScale, economical: _economicalRendering);
 
-  /// 电池模式逐块生成缓存，并让连续拖动、缩放和落笔优先使用渲染线程。
-  /// 等待时保留已有位图或矢量显示，既不冻结输入，也不改写原始点列。
+  /// _rasterWaitTimers：正在等待渲染空隙的可取消定时器集合，dispose 时统一取消，避免残留挂起定时器。
+  final Set<Timer> _rasterWaitTimers = <Timer>{};
+
+  /// _disposed：控制器是否已释放，阻止挂起的后台光栅等待继续调度。
+  bool _disposed = false;
+
+  /// 后台光栅化让路给正在进行的书写与页面拖动/缩放；电池模式采用更长空隙（100ms），
+  /// 接电模式同样避开落笔和连续拖动瞬间（60ms），避免 picture.toImage 抢占渲染线程导致掉帧。
   Future<bool> _waitForRasterTurn(bool Function() isCurrent) async {
-    if (!_economicalRendering) return isCurrent();
+    final int quietMs = _economicalRendering ? 100 : 60;
+    if (!_economicalRendering &&
+        !isInteracting &&
+        (!_viewActivity.isRunning ||
+            _viewActivity.elapsedMilliseconds >= quietMs)) {
+      return !_disposed && isCurrent();
+    }
     do {
-      await Future<void>.delayed(const Duration(milliseconds: 16));
-      if (!isCurrent()) return false;
-    } while (_economicalRendering &&
-        (isInteracting ||
-            (_viewActivity.isRunning &&
-                _viewActivity.elapsedMilliseconds < 100)));
-    return true;
+      if (_disposed) return false;
+      final completer = Completer<void>();
+      late final Timer timer;
+      timer = Timer(const Duration(milliseconds: 16), () {
+        _rasterWaitTimers.remove(timer);
+        if (!completer.isCompleted) completer.complete();
+      });
+      _rasterWaitTimers.add(timer);
+      await completer.future;
+      if (_disposed || !isCurrent()) return false;
+    } while (isInteracting ||
+        (_viewActivity.isRunning &&
+            _viewActivity.elapsedMilliseconds <
+                (_economicalRendering ? 100 : 60)));
+    return !_disposed;
   }
 
-  /// 接收页面可见矩形、缩放与设备像素比；按瓦片边界合并视口变化，只在区域或密度改变时通知缓存层。
+  /// 接收页面可见矩形、缩放与设备像素比；带边界滞回与预取缓冲合并视口变化，
+  /// 仅当真实可见区越出当前缓冲或密度/策略改变时通知缓存层，避免拖动跨网格线反复装卸瓦片。
   /// maxRasterDensity 限制显示密度，economical 只改变显示预算；原始采样点与导出精度不受影响。
   void updateView({
     required Rect? visibleRect,
@@ -235,13 +275,25 @@ class InkController extends ChangeNotifier {
       math.min(scale * pixelRatio, maxRasterDensity),
     );
     final cell = _inkTileExtent(density, economical: economical);
-    final region = visibleRect == null
+    if (!policyChanged &&
+        _rasterViewScale == density &&
+        visibleRect != null &&
+        _visiblePageRect != null &&
+        visibleRect.left >= _visiblePageRect!.left &&
+        visibleRect.top >= _visiblePageRect!.top &&
+        visibleRect.right <= _visiblePageRect!.right &&
+        visibleRect.bottom <= _visiblePageRect!.bottom) {
+      return;
+    }
+    // 向外预留 0.35 格缓冲再按瓦片网格对齐：既预热即将滚入的邻近瓦片，又防止边界来回微调抖动。
+    final Rect? padded = visibleRect?.inflate(cell * 0.35);
+    final region = padded == null
         ? null
         : Rect.fromLTRB(
-            (visibleRect.left / cell).floor() * cell,
-            (visibleRect.top / cell).floor() * cell,
-            (visibleRect.right / cell).ceil() * cell,
-            (visibleRect.bottom / cell).ceil() * cell,
+            (padded.left / cell).floor() * cell,
+            (padded.top / cell).floor() * cell,
+            (padded.right / cell).ceil() * cell,
+            (padded.bottom / cell).ceil() * cell,
           );
     if (!policyChanged &&
         _visiblePageRect == region &&
@@ -348,6 +400,9 @@ class InkController extends ChangeNotifier {
   /// 提供已提交笔迹的局部重绘信号，避免活动点刷新重绘整页。
   Listenable get committedRepaint => _committedRevision;
 
+  /// 提供嵌入图片集合变化的重绘信号，普通落笔不触发图片层扫描整页笔画。
+  Listenable get imageRepaint => _imageRevision;
+
   /// 提供当前未提交笔画的增量重绘信号。
   Listenable get activeRepaint => _activeRevision;
 
@@ -388,17 +443,103 @@ class InkController extends ChangeNotifier {
         ),
   ];
 
-  /// 作废受影响的静态显示缓存并递增提交版本；非追加编辑需清理空间索引，最后通知工具栏与宿主。
-  void _committedChanged({bool appendOnly = false}) {
+  /// 作废受影响的静态显示缓存并递增提交版本；非追加编辑需清理空间索引或推进结构代次，最后通知工具栏与宿主。
+  void _committedChanged({
+    bool appendOnly = false,
+    bool structureChanged = false,
+    bool imagesChanged = false,
+  }) {
     // 后续编辑、撤销、翻页接管控制；定位动画不阻塞实际操作。
     finishTextRelocation();
     if (!appendOnly) {
+      _committedStructureEpoch++;
       _committedRenderCache.clear();
       _tileCache.clear();
       _eraserBounds.clear();
+      _strokeJsonCache.clear();
+      _strokeJsonVersions.clear();
+      _strokeJsonEpoch++;
+      _imageRevision.value++;
+    } else {
+      if (structureChanged) {
+        _committedStructureEpoch++;
+        _eraserBounds.clear();
+      }
+      if (imagesChanged) _imageRevision.value++;
     }
     _committedRevision.value++;
     notifyListeners();
+  }
+
+  /// 使指定笔画的已编码 JSON 片段失效并递增版本，防止原位修改点列后保存旧坐标。
+  void _invalidateStrokeJson(Iterable<InkStroke> targets) {
+    for (final stroke in targets) {
+      _strokeJsonCache.remove(stroke);
+      _strokeJsonVersions[stroke] = (_strokeJsonVersions[stroke] ?? 0) + 1;
+    }
+  }
+
+  /// 构建增量保存负载及对应的回填回调；已编码历史笔画直接复用字符串片段，
+  /// 新增少量笔画（≤ 4 笔）同步编码入缓存，批量未编码笔画交给后台隔离线程编码并在完成后安全回填。
+  (PageInkSavePayload, void Function(Map<int, String> encoded))
+  buildSavePayload() {
+    final int count = strokes.length;
+    final List<String?> cached = List<String?>.filled(count, null);
+    final Map<int, InkStroke> uncached = <int, InkStroke>{};
+    final List<InkStroke> capturedRefs = List<InkStroke>.of(
+      strokes,
+      growable: false,
+    );
+    final Map<int, int> capturedVersions = <int, int>{};
+    final int capturedEpoch = _strokeJsonEpoch;
+
+    int missingCount = 0;
+    for (var i = 0; i < count; i++) {
+      final stroke = capturedRefs[i];
+      final existing = _strokeJsonCache[stroke];
+      if (existing != null) {
+        cached[i] = existing;
+      } else {
+        missingCount++;
+      }
+    }
+
+    // 日常连续书写每次自动保存通常只有 1–4 笔未缓存，直接编码只需几十微秒，
+    // 省去向后台克隆对象和回传字典的开销；刚载入整页时的批量未编码笔画则交给后台线程。
+    final bool encodeInline = missingCount <= 4;
+    for (var i = 0; i < count; i++) {
+      if (cached[i] != null) continue;
+      final stroke = capturedRefs[i];
+      if (encodeInline) {
+        final encoded = jsonEncode(stroke.toJson());
+        _strokeJsonCache[stroke] = encoded;
+        cached[i] = encoded;
+      } else {
+        uncached[i] = stroke.copy();
+        capturedVersions[i] = _strokeJsonVersions[stroke] ?? 0;
+      }
+    }
+
+    final payload = PageInkSavePayload(
+      updatedAt: DateTime.now(),
+      cachedJson: cached,
+      uncachedStrokes: uncached,
+    );
+
+    void adoptEncoded(Map<int, String> encoded) {
+      if (capturedEpoch != _strokeJsonEpoch || encoded.isEmpty) return;
+      for (final entry in encoded.entries) {
+        final index = entry.key;
+        if (index < 0 || index >= capturedRefs.length) continue;
+        final stroke = capturedRefs[index];
+        final expectedVersion = capturedVersions[index];
+        if (expectedVersion == null) continue;
+        if ((_strokeJsonVersions[stroke] ?? 0) != expectedVersion) continue;
+        _strokeJsonCache[stroke] = entry.value;
+      }
+    }
+
+    return (payload, adoptEncoded);
   }
 
   /// 只递增活动笔迹版本，让新增采样点局部重绘，不广播整页状态。
@@ -505,10 +646,15 @@ class InkController extends ChangeNotifier {
     selectedStrokes.clear();
     lassoPoints.clear();
     _committedRenderCache.invalidate(snapshot.points.keys);
+    _invalidateStrokeJson(snapshot.points.keys);
     for (final stroke in snapshot.points.keys) {
       _eraserBounds.remove(stroke);
     }
-    _committedChanged(appendOnly: true);
+    _committedChanged(
+      appendOnly: true,
+      structureChanged: true,
+      imagesChanged: true,
+    );
     _activeChanged();
     _selectionChanged();
     onCommitted();
@@ -534,10 +680,18 @@ class InkController extends ChangeNotifier {
   /// 释放活动笔迹路径、已提交笔迹的绘制缓存和各图层重绘信号。
   @override
   void dispose() {
+    _disposed = true;
+    for (final timer in _rasterWaitTimers) {
+      timer.cancel();
+    }
+    _rasterWaitTimers.clear();
     _clearActivePathCache();
     _committedRenderCache.clear();
+    _strokeJsonCache.clear();
+    _strokeJsonVersions.clear();
     _tileCache.dispose();
     _viewRevision.dispose();
+    _imageRevision.dispose();
     _committedRevision.dispose();
     _activeRevision.dispose();
     _selectionRevision.dispose();

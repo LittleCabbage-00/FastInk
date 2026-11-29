@@ -130,7 +130,7 @@ dist/                          ← 发行包和校验文件
 3. **`await _saveNow()` 的契约是刷盘**：即使没有新内容也会等在途写入落地。旋转、复制页这类"先读后写"的存储层操作依赖这一点；`loadPageInk` 自己也会等同键的在途写入。
 4. **会改写笔迹的输入（落笔、撤销/重做、删除或复制选区、清空、插入图片、提交文本）必须避开加载和旋转/导出窗口**——统一判据是 `DocumentController.inkInputBlocked`（= `pageLoading || inkLocked`），别在入口各抄一遍两个标志。窗口里的修改属于旧页或旧坐标系，提交块结尾的 `dirty = false` 会把它无声吞掉，保存回去则会覆盖刚写好的盘上内容。
 
-`InkPreview` 只接受 `List<InkStroke>`，不认 `InkController`，所以当前页和缓存页走同一套绘制代码。嵌入图片要访问文件系统，引擎层不依赖 `dart:io`，因此由调用方通过 `imagesBuilder` 构造图层——注意缩略图必须传 `cacheWidth`，否则每张嵌入图都会按原图分辨率解码；实时页还要给 `EmbeddedImageLayer` 传同一个 `committedRepaint`，拖动图片选区时缩略图才会跟手。
+`InkPreview` 接受 `List<InkStroke>`，当前页通过可选的 `live` 传入控制器并由独立的 `_LiveInkThumbnail` 维护单张受限缩略位图与增量追加缓存，不再在侧栏挂载整套主画布瓦片，也不占用主画布 `_InkTileCache` 预算或队列。嵌入图片要访问文件系统，引擎层不依赖 `dart:io`，因此由调用方通过 `imagesBuilder` 构造图层——注意缩略图必须传 `cacheWidth`，否则每张嵌入图都会按原图分辨率解码；实时页给 `EmbeddedImageLayer` 传 `imageRepaint`（仅在图片增删改或变换时通知），普通落笔不触发图片层遍历整页笔画。
 
 侧栏列表的槽位不等于页码：书签页签里槽位是"第几个书签"。所有按滚动范围装载的流程（笔迹、懒 PDF 缩略图）都必须先按槽位取可见区间，再经书签映射换成文档页码。
 
@@ -181,9 +181,11 @@ dist/                          ← 发行包和校验文件
 
 ## 笔迹引擎
 
-- `src/engine/ink_canvas.dart`：数据控制器、撤销历史和共享枚举。
+- `src/engine/ink_canvas.dart`：数据控制器、撤销历史、增量保存负载（`buildSavePayload`）与共享枚举。
+- `src/engine/ink_committed_layers.dart` / `src/engine/ink_tile_cache.dart`：静态笔迹的空间分块布局与 GPU 瓦片缓存。尾部追加（落笔/文字/图片/粘贴）按 `O(1)` 增量更新受影响的 1–4 块瓦片；橡皮整笔删除与局部切分通过 `applyStrokeReplacements` 原地更新受影响的 1–4 块瓦片而不重扫整页笔画；同槽位新修订位图生成后立即淘汰旧修订防止显存被死缓存挤满；已有前缀位图时直接贴底图再补绘尾部新增笔画，放宽防抖合并连笔；缩放跨密度阈值先回退复用已有密度位图；含荧光笔的密集瓦片对连续普通笔画分段（≥ 8 笔）单独栅格化同时保留荧光笔 `BlendMode.multiply` 叠放顺序；深色阅读滤镜直接附着在瓦片图像与不透明活动笔画的 `Paint.colorFilter` 上，避免整页离屏 `saveLayer`；`updateView` 带 0.35 格缓冲与滞回，且后台光栅化在接电与电池模式下均避让活动书写和拖动。
+- `src/engine/ink_stroke_render_cache.dart`：单笔 `ui.Picture` 与边界缓存，支持按笔画反向索引执行 `O(1)` `invalidate` / `evict`，铅笔和半透明笔画采用保序连续同宽批绘（run-length `drawRawPoints`）。
 - `src/engine/ink_controller_drawing.dart`：落笔、形状、文本创建与编辑。
-- `src/engine/ink_controller_selection.dart`：套索、命中测试和橡皮擦。
+- `src/engine/ink_spatial_bounds.dart` / `src/engine/ink_controller_selection.dart`：套索条带索引、命中测试和橡皮擦。橡皮使用按需懒建并增量维护的 `16×16` 归一化空间网格缩小候选集，高频移动采样按显示帧合批执行 `eraseBatch`（保留完整轨迹、过滤微小抖动并合并每帧重绘通知）；侧栏 `_LiveInkThumbnail` 在密集页（> 60 笔）擦除/交互期间沿用缓存位图、手势结束后异步重烘培；`_EraserCursorPainter` 按直径缓存文字排版。
 - `src/engine/ink_controller_transform.dart`：移动、等比缩放、自由旋转、撤销/重做。
 - `src/engine/ink_layer_state.dart`：单指针输入状态机和笔侧键中途切换。
 - `src/engine/ink_painters.dart`：持久笔迹、活动笔迹、选区和光标绘制。
@@ -217,7 +219,7 @@ dist/                          ← 发行包和校验文件
 
 预取是推测工作，只允许一个后台 PDF 转换同时进行，并在快速翻页时延迟启动。可见页渲染不等待这个延迟；普通钢笔悬停也不能触发整个笔迹层重建。
 
-笔迹保存按页面串行。开始等待磁盘前先截取不可变快照，失败后必须允许下一次保存继续执行。
+笔迹保存按页面串行。主编辑器的 `_saveNow` 通过 `InkController.buildSavePayload` 与 `NoteRepository.savePageInkPayload` 复用未改动历史笔画的已编码 JSON 片段，在后台隔离线程内完成拼装与原子落盘（仅回传本次新编码的片段，原位变换或撤销会主动使对应笔画缓存失效），避免密集页自动保存反复在界面线程深拷贝整页点列；失败后必须允许下一次保存继续执行。首页的 `_inkChanged` 和 `_inkCommitted` 按工具栏/选区状态签名和状态文本去重，连续落笔未改变按钮状态时不触发整页 `setState` 重建。
 
 ## 修改功能时
 

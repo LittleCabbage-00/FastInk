@@ -3,7 +3,7 @@ description: "A low-latency, page-lazy ink notebook for very large image documen
 # 桌面应用通过 GitHub 发布源码，禁止误发布到 pub.dev。
 publish_to: 'none'
 # 应用显示版本与构建号；构建前由 scripts/sync_app_version.dart 同步。
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   sdk: ^3.12.2
